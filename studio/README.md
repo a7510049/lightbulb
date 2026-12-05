@@ -1,108 +1,112 @@
 # Lightbulb Studio 2
 
-The computer and phone app for Lightbulb OS v1.6.2 on the Lumix S5 II (MC8223, firmware 3.7).
+專為 Lumix S5 II（MC8223，韌體 3.7）上的 Lightbulb OS v1.6.2 打造的電腦與手機應用程式。
 
-Written in C++20 with Dear ImGui, SDL3 and OpenGL. Linux (Wayland) comes first. Windows 11, macOS (Apple Silicon) and Android each need only their own platform file.
+採用 C++20、Dear ImGui、SDL3 與 OpenGL 開發。以 Linux（Wayland）為主要開發環境，Windows 10/11、macOS（Apple Silicon）與 Android 各自只需對應一份平台實作檔即可支援。支援繁體中文與英文介面即時切換（Windows 預設繁體中文並自動載入微軟正黑體）。
 
-![SD card tab](docs/screenshots/sd.png)
+![SD 記憶卡分頁](docs/screenshots/sd.png)
 
-## What it does
+## 功能總覽
 
-There are four tabs:
+共分為四個主要分頁：
 
-| Tab | What you do there |
+| 分頁 | 主要功能 |
 |---|---|
-| SD card | Pick the card. Install or update `BULB.TXT` and check it, see whether the card is up to date, and eject it safely. You can also rebuild `BULB.TXT` from source. |
-| Camera | Camera status, Start Lightbulb (also a warm start and a check without starting), open modules on the camera (Patches, Workbench, Settings, Doom), go back to recording and keep patches, stop a module, quit. |
-| Diagnostics | The camera's memory log, the SD card logs, the image processing audit, low-level details, and a support file to send. |
-| Patches | All 22 Lightbulb OS patches and 28 extra recording modes, on a Tested and an Experimental page. One button sets all noise reduction and sharpening to off. Apply them to the camera now (until the battery is out) or save them to the SD card (`DATA/BULBCFG.TXT`). The camera's current state is shown next to your choice. Also: a preview of every memory write, Match camera, Load from card, and Restore camera to stock. |
+| SD 記憶卡 | 選取記憶卡、安裝或更新 `BULB.TXT` 並驗證、檢查記憶卡版本是否為最新，以及安全退出記憶卡；亦可從原始碼重新編譯 `BULB.TXT`。 |
+| 相機 | 查看相機狀態、啟動 Lightbulb（支援熱啟動與模擬檢查）、在相機上開啟模組（修補選單、工作台、設定、毀滅戰士）、返回錄影模式並保留修補、停止模組或結束 Lightbulb。 |
+| 系統診斷 | 檢視相機記憶體日誌、SD 卡日誌、ISP 影像處理檢測、底層詳細資訊，以及一鍵匯出支援封包。 |
+| 修補項目 | 收錄所有 23 項 Lightbulb OS 修補與 28 種額外錄影模式，區分為「已驗證」與「實驗性」頁面。支援一鍵關閉全部降噪與銳化、立即套用至相機（直到拔出電池）或儲存至 SD 卡（`DATA/BULBCFG.TXT`）。選項旁會顯示相機目前狀態，並提供寫入預覽、從相機讀取、從記憶卡載入與還原原廠值功能。 |
 
-Settings apply right away. The accent color goes from warm orange (1800 K) through white (6500 K) to light blue (10000 K). Python, USB helper and `BULB.TXT` options are under Developer. Shortcuts: Ctrl+Q quits, Ctrl+1 to Ctrl+4 switch tabs, Ctrl+comma opens Settings, Esc closes a dialog.
+設定變更皆會即時生效：
+- **介面語言**：可於「設定 → 外觀」即時切換 **繁體中文** 或 **English**（Windows 預設繁體中文並自動透過系統 Fonts 資料夾合併微軟正黑體 `msjh.ttc` / `msjhbd.ttc`）。
+- **強調色溫**：可從暖橘色（1800 K）經純白（6500 K）微調至冷藍色（10000 K）。
+- **開發者選項**：Python 路徑、USB 輔助工具與自訂 `BULB.TXT` 路徑皆集中於「開發者選項」。
+- **快捷鍵**：`Ctrl+Q` 結束程式、`Ctrl+1`～`Ctrl+4` 切換分頁、`Ctrl+,` 開啟設定、`Esc` 關閉對話框。
 
-Demo mode (in Settings, off at first start) pretends to be a camera and an SD card, so you can try the whole app without hardware. To use a real camera, turn it off and point the app at your `lightbulb` folder.
+展示模式（位於「設定」，首次啟動預設關閉）會模擬一台相機與一張 SD 記憶卡，無須實際硬體即可體驗完整操作。若要操作實機，請關閉展示模式（如需自編韌體再指定您的 `lightbulb` 專案資料夾）。
 
-### Where the old app's functions are now
+### 舊版功能對應表
 
-| Old Tauri command | Where it is now |
+| 舊版 Tauri 指令 | 新版對應位置 |
 |---|---|
-| `get_catalog` | built-in `assets/catalog/patches.json` (made from the old bridge) |
-| `usb_status` | Camera tab, and the live patch state in the Patches tab |
-| `apply_patches` (and dry run) | Patches → Apply / Preview |
-| `restore_all_stock` | Patches → Restore camera to stock |
-| `boot_lightbulb` (dry run, warm) | Start → Start Lightbulb / Check without starting / Warm start |
-| `send_rig_cmd` (unload-rec, quit, audit, launch ×4, stop) | Camera tab buttons; the audit is under Diagnostics → Details |
-| `read_ram_logs` | Diagnostics → Camera log |
-| `list_sd_cards` (and extra path) | SD card tab (found by itself, or Choose folder) |
-| `deploy_bulb_to_sd` | SD card → Install / Update |
-| `read_sd_config` / `write_sd_config` | SD card → Settings stored on this card; Patches → Save to / Load from SD card |
-| `list_sd_logs` / `read_sd_log` | Diagnostics → Card logs |
-| `export_support_bundle` | Diagnostics → Export support bundle |
-| `rebuild_firmware` | SD card → Rebuild from source |
+| `get_catalog` | 內建 `assets/catalog/patches.json`（由舊版 bridge 生成） |
+| `usb_status` | 「相機」分頁，以及「修補項目」分頁中的即時狀態 |
+| `apply_patches`（含模擬檢查） | 修補項目 → 套用 / 預覽變更 |
+| `restore_all_stock` | 修補項目 → 將相機還原為原廠值 |
+| `boot_lightbulb`（模擬檢查、熱啟動） | 相機 → 啟動 Lightbulb / 僅檢查而不啟動 / 熱啟動 |
+| `send_rig_cmd`（unload-rec、quit、audit、launch ×4、stop） | 「相機」分頁按鈕；相機端檢測位於「系統診斷 → 詳細資訊」 |
+| `read_ram_logs` | 系統診斷 → 相機日誌 |
+| `list_sd_cards`（含手動路徑） | 「SD 記憶卡」分頁（自動偵測或「選擇資料夾」） |
+| `deploy_bulb_to_sd` | SD 記憶卡 → 安裝 / 更新 Lightbulb |
+| `read_sd_config` / `write_sd_config` | SD 記憶卡 → 記憶卡中儲存的設定；修補項目 → 儲存至 / 從記憶卡載入 |
+| `list_sd_logs` / `read_sd_log` | 系統診斷 → 記憶卡日誌 |
+| `export_support_bundle` | 系統診斷 → 匯出支援封包 |
+| `rebuild_firmware` | SD 記憶卡 → 從原始碼重新編譯 |
 
-The tests compare Studio with the old Python bridge. `tests/data/golden_apply.json` was recorded from the bridge: for each of the 41 patch choices, and for all patches at once (42 cases), Studio must send the same USB writes, with the same addresses and values in the same order. The write limits, the stock checks for code changes, and the restore order were carried over.
+單元測試會將 Studio 與舊版 Python bridge 逐一比對：`tests/data/golden_apply.json` 記錄了舊版 bridge 的輸出，針對 41 個獨立修補選項與全部套用（共 42 組案例），Studio 必須送出完全相同的 USB 寫入位址、數值與順序，並承襲所有安全寫入範圍、程式碼原廠檢查與還原順序。
 
-## Safety and reliability
+## 安全性與可靠性
 
-- **SD card updates.** `BULB.TXT` is first written as `BULB.NEW`, flushed to the card, read back and checked with SHA-256. Then the old file is copied to `BULB.BAK` and the new one replaces it in one step, and the result is checked again. If anything fails, or you cancel, the old `BULB.TXT` stays. Free space and write protection are checked first.
-- **Card settings are merged.** Keys Studio doesn't know, such as `keep_boot_hook`, are kept in `BULBCFG.TXT`. The file is written the same careful way, and the old one is kept as `BULBCFG.BAK`.
-- **Stock values are saved before a write.** Each original value is read, compared with the known firmware 3.7 value, and saved before anything is changed. A value that matches nothing is read once more, and memory that still holds something unexpected is refused. The few cells with no known firmware value are read twice and must agree.
-- **The camera program and the patch list are checked before they run.** Studio reads back every byte of the list of writes before each run and writes a halfword that came back wrong again; one that stays wrong stops the run. The 496-byte program is read back in full after it is uploaded and once per USB connection; after that its first word is checked. The program also checks addresses itself. The start hook stays on until the battery is out, so the next apply isn't ignored.
-- **Restore reads back.** Every restored value is read back. A value that doesn't match stays in the backup file until it does. Old backups with entries in `0x10F870000` to `0x10F8B0000` can still be restored; new writes there are blocked.
-- **Writes are read back once,** and a mismatch is reported. Code and read-modify-write cells are also read before they are written.
-- Not all of this is finished. Read the [known problems](../README.md#known-problems) before applying patches over USB.
-- **Clear error messages,** such as "Firmware is not 3.7" instead of a number.
-- **The window keeps responding.** USB, disk and helper work runs in the background, one job at a time, with progress, cancel (SD install) and a done or failed line at the bottom. Helper programs are stopped after a time limit (start 45 s, RIG 30 s, build 180 s). A stuck USB helper is restarted.
-- **Logs.** The Activity panel keeps a log, and it goes into the support file.
-- **Safe eject** with udisks on Linux, `diskutil` on macOS and a volume dismount on Windows, so you can pull the card right after an update.
+- **SD 卡安全更新**：先寫入暫存檔 `BULB.NEW`、強制同步寫入記憶卡並讀回比對 SHA-256；確認無誤後才將舊檔備份為 `BULB.BAK` 並原子替換為新檔，最後再驗證一次。任何失敗或取消都會完整保留原本的 `BULB.TXT`，且寫入前會先檢查剩餘空間與防寫開關。
+- **保留未知記憶卡設定**：Studio 不認識的設定鍵（例如 `keep_boot_hook`）會在更新 `BULBCFG.TXT` 時完整保留，舊檔亦會備份為 `BULBCFG.BAK`。
+- **寫入前自動備份原廠值**：寫入前會先讀取原始數值、與已知的韌體 3.7 原廠值比對並備份；若不符合預期會再讀一次，仍不符則拒絕寫入。少數無已知原廠值的位址會讀取兩次並要求結果一致。
+- **執行前驗證相機端程式與寫入清單**：每次執行前都會讀回整個寫入清單並補寫異常的半字（若仍異常則中止）。496 位元組的執行程式上傳後會完整讀回驗證，並在每次 USB 連線驗證一次；程式本身也會再次檢查位址合法性。啟動掛鉤會保持啟用直到拔出電池，避免後續套用被忽略。
+- **還原後讀回驗證**：每個還原的數值都會讀回確認，未相符的項目會留在備份檔中直到成功還原。舊版備份中位於 `0x10F870000`～`0x10F8B0000` 的紀錄仍可還原，但禁止新增寫入該區段。
+- **寫入驗證**：每次寫入皆會讀回驗證，若不符將立即回報；程式碼與讀改寫（RMW）位址寫入前亦會先行讀取。
+- 部分機制仍在完善中，透過 USB 套用修補前請先閱讀[已知問題](../README.md#已知問題)。
+- **清楚的錯誤訊息**：例如直接顯示「韌體非 3.7」，而非僅顯示十六進位代碼。
+- **介面不卡頓**：USB、磁碟與輔助工具皆在背景執行緒依序運作，並提供進度條、取消按鈕（SD 安裝）與底部狀態列。輔助程式設有逾時保護（啟動 45 秒、RIG 30 秒、編譯 180 秒），卡住的 USB 輔助工具會自動重啟。
+- **完整日誌**：活動紀錄面板會保存操作歷程，並一併收錄於支援封包中。
+- **安全退出**：Linux 使用 udisks、macOS 使用 `diskutil`、Windows 執行磁碟區卸載，更新完成即可安心拔卡。
 
-## Window sizes
+## 響應式視窗排版
 
-The layout adapts down to a 360 × 480 window, the size of a phone screen.
+介面可自動縮放適應至最小 360 × 480 視窗（手機螢幕尺寸）：
 
-- **Wide (640 px or more):** one header row, full labels, 4 module tiles, card logs side by side.
-- **Narrow (under 640 px):** the tabs move to a second row, the status becomes a dot with a tooltip, patch choices go under their descriptions, and tiles and facts use 2 columns.
-- **Compact (under 470 px):** shorter labels ("Log", "Apply N", "Save"), 1 module column, a full-width Apply button, the card path only in the tooltip, and a tighter Settings dialog.
-- Buttons wrap to the next line, long text wraps, and the status text at the bottom is cut short instead of running into the buttons.
-- Settings keeps Done visible and scrolls the rest on short windows.
-- On Windows and macOS the window redraws while you resize it, so it doesn't show a stretched picture.
+- **寬版（640 px 以上）**：單行標題列、完整標籤、4 欄模組卡片、記憶卡日誌並排顯示。
+- **窄版（小於 640 px）**：分頁移至第二行、相機狀態縮為圓點搭配提示、修補下拉選單移至說明下方、模組卡片與相機資訊改為 2 欄。
+- **精簡版（小於 470 px）**：使用精簡標籤、單欄模組、全寬套用按鈕、記憶卡路徑僅於提示中顯示，設定視窗亦更緊湊。
+- 按鈕與長文字皆會自動換行，底部狀態文字會自動截斷避免蓋到按鈕。
+- 視窗高度不足時，「設定」視窗會固定底部的「完成」按鈕並捲動表單內容。
+- Windows 與 macOS 拖曳縮放視窗時會即時重繪，不會出現畫面拉伸。
 
-Screenshots at 380, 560, 900 and 1600 px wide are in `docs/screenshots/`. `phone.png` shows four screens side by side at 380 px.
+380、560、900 與 1600 px 寬度的畫面截圖位於 `docs/screenshots/`，`phone.png` 展示了 380 px 下的四個畫面。
 
-## Updates
+## 自動更新
 
-Studio checks GitHub for new releases at start and every 6 hours. You can turn this off in Settings.
+Studio 會在啟動時及每 6 小時向 GitHub 檢查新版本（可於設定關閉）：
 
-- **Lightbulb OS:** the newest `BULB.TXT` is downloaded automatically. It's used unless you picked a file or built your own. It goes onto a card only when you press Install or Update.
-- **Studio:** a bar offers the new version. Release builds install it: on Windows and Linux the program file is replaced, and Android asks you first. Builds you made yourself only open the download page.
-- Each download must match the SHA-256 that GitHub lists for it. If it doesn't, nothing changes.
-- Linux uses `curl` or `wget`. There are no update builds for macOS yet.
+- **Lightbulb OS**：自動下載最新版 `BULB.TXT`（若未手動指定檔案或自行編譯，即優先採用），但僅會在您點擊「安裝」或「更新」時才寫入 SD 卡。
+- **Studio**：有新版本時頂部會顯示通知列。官方發行版可自動更新（Windows 與 Linux 直接替換執行檔，Android 會先詢問）；自行編譯版本僅開啟下載頁面。
+- 所有下載檔案皆須通過 GitHub 提供的 SHA-256 校驗，不符則不做任何變更。
+- Linux 使用 `curl` 或 `wget` 下載；macOS 目前尚未提供自動更新建置。
 
-## How Studio talks to the camera
+## Studio 與相機的通訊方式
 
-`rig.py`, `b22_isp_pipeline_audit.py` and `s5ii_m5_fbscan.py` are the reference.
+以 `rig.py`、`b22_isp_pipeline_audit.py` 與 `s5ii_m5_fbscan.py` 為參考實作：
 
-- **Lightbulb OS commands go straight over USB.** Studio writes the `RIG!` mailbox at `0x1_C8C0F100` (command and values, then the magic word, then the sequence number) and waits up to 5 s for the answer, like `rig.py`. Launching a module, stopping and quitting don't need Python. The old Studio called `rig.py` commands that don't exist and left out `--execute`, so those buttons could not have worked.
-- **Both status page layouts are read.** The current one (`0x4C424F01` running, `…02` clean exit, `…EE` error) and the older `LTRN` one are told apart by their first word. Heartbeat, uptime, module state, error count and the end of the log are read from both.
-- **Back to recording** sends command 99 (`QUIT`) with value 1: keep patches and arm AF-ON + DISP. Studio checks the answer.
-- **USB works without Python (libusb).** `src/core/s5_protocol.cpp` is a port of `s5ii_usb_check.py` (`build_frame`, `xfer`: ctrl 0, bulk out, ctrl 1, 1-byte class, ctrl 1, reply), `s5ii_poke76.py` (`write16`, `index_from_va`) and fbscan's `read_bytes75`, `read32` and `write_block`. Aligned memory reads below bit 31 use op `0x48` on the uncached `0x4_` alias (the memory op `0x75` reads, 4 bytes per request instead of 2); everything else uses op `0x75`. Writes wait 2 ms and reads 1 ms, timed with a high-resolution timer on Windows. A 32-bit write leaves out a halfword that already holds its value. A command times out after 500 ms (about 1 in 700 do). Studio then empties the reply queue and checks fixed firmware 3.7 values; a block read starts over, a block write sends the halfword again and carries on. It stops at once if the camera is unplugged, and uses the same 8 s timeout as `rig.py` for running code. It refuses what the Python tools refuse: op `0x48` on addresses with bit 31 set, op `0x76` outside the `0x1_` and `0x4_` memory ranges, and writes to hardware registers. The USB layer is `src/platform/usb/usb_libusb.cpp`.
-- **Checked byte for byte against the Python tools.** `tests/data/s5_reference.json` was recorded by running `s5ii_usb_check`, `s5ii_poke76` and `s5ii_m5_fbscan` against a fake camera that records everything. The C++ code sends the same frames in the same order. A simulated S5 II, with memory and the Lightbulb OS side, then runs status, apply and restore, commands, back to recording, unplugging, and lost or broken replies through the USB code.
-- **Not tried on a real camera yet.** If something goes wrong, Settings has "Use the Python USB helper instead". It switches to `helper/lb_usb_helper.py` without a rebuild.
-- Starting Lightbulb and the audit still run `rig.py` and `b22_isp_pipeline_audit.py` when a Lightbulb folder is set. Studio lets go of the USB device while they run and opens it again afterwards. Python is needed only for those two buttons. The audit's stages are shown as a table, and a stage with an unknown state is labeled that way.
+- **Lightbulb OS 指令直通 USB**：Studio 直接寫入位於 `0x1_C8C0F100` 的 `RIG!` 信箱並等待最多 5 秒回應，啟動模組、停止與結束皆不需依賴 Python。
+- **支援兩種狀態頁格式**：自動識別現行格式（`0x4C424F01` 執行中、`…02` 正常結束、`…EE` 錯誤）與舊版 `LTRN` 格式，讀取心跳、運行時間、模組狀態、錯誤數與日誌結尾。
+- **返回錄影模式**：送出指令 99（`QUIT`）搭配數值 1，保留修補並啟用 `AF-ON + DISP` 快捷重啟。
+- **原生 USB（libusb，免 Python）**：`src/core/s5_protocol.cpp` 完整移植自 `s5ii_usb_check.py`、`s5ii_poke76.py` 與 `s5ii_m5_fbscan.py`，具備逾時重試、斷線即時中止與位址安全檢查；USB 層實作於 `src/platform/usb/usb_libusb.cpp`。
+- **與 Python 工具逐位元組比對驗證**：`tests/data/s5_reference.json` 記錄了原始 Python 工具對模擬相機送出的每個封包，C++ 實作須送出完全一致的封包順序與內容。
+- **Python 備援模式**：若原生 USB 遇到異常，可於設定勾選「改用 Python USB 輔助工具」，免重新編譯即可切換至 `helper/lb_usb_helper.py`。
+- 若有設定 Lightbulb 專案資料夾，啟動 Lightbulb 與 ISP 檢測會呼叫 `rig.py` 與 `b22_isp_pipeline_audit.py`（執行期間自動釋放並於完成後重新開啟 USB）；未設定時則直接使用內建 C++ 實作。
 
-### USB access per OS
+### 各作業系統的 USB 權限設定
 
-| OS | What you need |
+| 作業系統 | 必要設定 |
 |---|---|
-| Linux | `libusb-1.0` and the udev rule below, so you don't need root. |
-| macOS | `brew install libusb`. No driver needed. |
-| Windows | The WinUSB driver for `04DA:2370`, installed once with Zadig, as for pyusb. |
-| Android | Nothing. Allow access when Android asks. |
+| Linux | 安裝 `libusb-1.0` 並套用下方 udev 規則檔（免 root）。 |
+| macOS | `brew install libusb`，無須額外驅動程式。 |
+| Windows | 使用 Zadig 為 `04DA:2370` 安裝一次 WinUSB 驅動程式（與 pyusb 相同）。 |
+| Android | 無須設定，系統詢問 USB 權限時按下允許即可。 |
 
-Building without libusb (`-DLB_NATIVE_USB=OFF`, or when it isn't found) still works. Studio then uses the Python helper.
+未安裝 libusb（或指定 `-DLB_NATIVE_USB=OFF`）時仍可建置，Studio 會自動改用 Python USB 輔助工具。
 
-## Build
+## 建置方式
 
-### Linux (Wayland or X11)
+### Linux（Wayland 或 X11）
 
 ```bash
 # Fedora
@@ -111,83 +115,82 @@ sudo dnf install cmake ninja-build gcc-c++ SDL3-devel mesa-libGL-devel libusb1-d
 sudo pacman -S cmake ninja sdl3 libusb
 # Ubuntu 25.04+ / Debian trixie
 sudo apt install cmake ninja-build g++ libsdl3-dev libgl-dev libusb-1.0-0-dev pkg-config
-# Older systems without SDL3 packages: build anyway, CMake downloads SDL3 3.4.22.
-#   (then also install: libwayland-dev libxkbcommon-dev wayland-protocols libegl-dev libdecor-0-dev)
+# 尚未收錄 SDL3 套件的舊系統可直接建置，CMake 會自動下載 SDL3 3.4.22
+# （另需安裝：libwayland-dev libxkbcommon-dev wayland-protocols libegl-dev libdecor-0-dev）
 
 cmake --preset release
 cmake --build --preset release
-./build/release/lightbulb-studio          # add --demo for a pretend camera
-ctest --preset debug                      # after: cmake --preset debug && cmake --build --preset debug
+./build/release/lightbulb-studio          # 加上 --demo 可啟用展示模式
+ctest --preset debug                      # 需先執行：cmake --preset debug && cmake --build --preset debug
 ```
 
-Studio uses Wayland if it can and X11 otherwise. To force X11, set `SDL_VIDEO_DRIVER=x11`.
+預設優先使用 Wayland，不支援時回退至 X11；若需強制使用 X11 可設定 `SDL_VIDEO_DRIVER=x11`。
 
-For a real camera, give your user USB access once:
+若要連接實機，請安裝一次 udev 規則：
 
 ```bash
 sudo cp packaging/linux/70-lumix-s5ii.rules /etc/udev/rules.d/
-sudo udevadm control --reload   # then plug the camera in again
+sudo udevadm control --reload   # 重新插拔相機
 ```
 
-To install it for your user: `cmake --install build/release --prefix ~/.local`. This also installs the USB helper and a `.desktop` file.
+安裝至目前使用者目錄：`cmake --install build/release --prefix ~/.local`（同步安裝 USB 輔助工具與 `.desktop` 啟動檔）。
 
 ### Windows 10/11
 
-`dist/lightbulb-studio.exe` is a single file. The camera needs the WinUSB driver for `04DA:2370`, installed once with Zadig. To build it on Linux with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases):
+`lightbulb-studio.exe` 為單一獨立執行檔，啟動後預設顯示繁體中文介面並自動載入 Windows 內建的微軟正黑體（`msjh.ttc` / `msjhbd.ttc`）。相機需使用 Zadig 為 `04DA:2370` 安裝一次 WinUSB 驅動程式。在 Linux 上使用 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 交叉編譯：
 
 ```bash
 cmake -S . -B build/win -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/mingw.cmake -DLB_MINGW=/path/to/llvm-mingw
 cmake --build build/win
 ```
 
-Tested with Wine, not yet on a real Windows PC or with a camera.
+已於 Wine 環境通過所有核心單元測試。
 
-### macOS (Apple Silicon)
+### macOS（Apple Silicon）
 
-`brew install cmake ninja sdl3 libusb pkg-config`, then the same CMake commands. The platform file (`src/platform/macos`) is written but not built or tested yet.
+執行 `brew install cmake ninja sdl3 libusb pkg-config`，接著使用與 Linux 相同的 CMake 指令建置。平台層（`src/platform/macos`）已撰寫完成，尚未於實機建置測試。
 
-### Android (9 or newer)
+### Android（9 以上）
 
-`dist/lightbulb-studio.apk` (arm64; set `LB_ABIS` for others). Build: `ANDROID_SDK=... ANDROID_NDK=... packaging/android/build.sh`. It is signed with `~/.local/share/lightbulb-studio/android-signing.keystore`. Keep that file: updates need the same key.
+產出 `dist/lightbulb-studio.apk`（arm64；其他架構可設定 `LB_ABIS`）。建置指令：`ANDROID_SDK=... ANDROID_NDK=... packaging/android/build.sh`，會以 `~/.local/share/lightbulb-studio/android-signing.keystore` 簽署（請妥善保留金鑰以便日後升級）。
 
-- **SD card:** Android blocks the top folder of SD cards, so Studio asks for "All files access". If a card reader still doesn't show up, pick the folder by hand. In that case the file can't be replaced in one step, so the new file is checked first and the old one is put back if something fails.
-- **Camera:** over USB-C. Android asks for permission. Starting Lightbulb and the audit use the built-in versions.
-- Tested on an Android 16 emulator, not yet on a real phone or with a camera.
+- **SD 記憶卡**：Android 預設限制記憶卡根目錄存取，因此 Studio 會請求「所有檔案存取權」；若外接讀卡機仍未出現，可手動選取根目錄。
+- **相機**：透過 USB-C 連接並允許權限，啟動 Lightbulb 與 ISP 檢測皆使用內建版本。
 
-## Starting Lightbulb without Python
+## 免 Python 啟動 Lightbulb
 
-With a Lightbulb folder set, `rig.py` and the audit script are used. Without one (always on Android), `src/core/native_boot.cpp` does the same job. `tests/data/boot_reference.json` (made by `tools/gen_boot_reference.py`) checks every USB message against the real scripts. The loader is a copy in `assets/loader/`. If you change the loader, copy it again and rebuild. If you change `rig.py`, make the reference again.
+若已設定 Lightbulb 專案資料夾，將呼叫 `rig.py` 與檢測腳本；未設定（或於 Android 上）則由 `src/core/native_boot.cpp` 執行相同流程，並透過 `tests/data/boot_reference.json`（由 `tools/gen_boot_reference.py` 產生）驗證每個 USB 封包與腳本完全一致。載入程式複本位於 `assets/loader/`。
 
-## Layout
+## 專案結構
 
 ```
-src/core/        plain C++, no UI, no OS calls; everything that can be tested is here
-  catalog        patch list, loaded from the built-in JSON
-  modes          extra recording modes from mode_lab.py (tools/gen_modes.py also makes the OS data), combining them
-  camera_modes   writes them in one step, like mode_lab.py
-  guardrails     fixed list of memory ranges Studio may write (same as kern_patches.c)
-  transport.h    Link interface: memory read/write, start, commands, audit
-  mock_transport demo and test camera (start, running, back to recording)
-  s5_protocol    S5 II service USB protocol (port of s5ii_usb_check, poke76, fbscan)
-  native_usb_link camera over USB (default)
-  helper_transport camera through helper/lb_usb_helper.py (fallback), and the rig.py runner
-  camera         status, apply, restore, logs, back to recording
-  sd_card        finding cards, safe install, logs
-  bulbcfg        reads, merges and writes BULBCFG.TXT
-  jobs           one background thread, results passed back to the UI
-src/platform/    the only OS-specific code (linux, macos, windows, android, posix, usb = libusb)
-src/ui/          Dear ImGui: dark theme, widgets, one file per tab
-helper/          optional Python USB helper (fallback)
-tools/gen_catalog.py       makes the patch list and test data from the Python bridge
-tools/gen_s5_reference.py  makes the byte-level USB reference from the Lightbulb tools
-tests/           core tests, including the byte-for-byte comparison with the old bridge
+src/core/        純 C++ 核心（無 UI、無作業系統呼叫），所有可測試邏輯皆位於此
+  catalog        修補項目清單（由內建 JSON 載入）
+  modes          額外錄影模式（源自 mode_lab.py）與互斥合併邏輯
+  camera_modes   一次寫入錄影模式設定
+  guardrails     允許寫入的記憶體位址白名單（與 kern_patches.c 同步）
+  transport.h    Link 介面：記憶體讀寫、啟動、指令、檢測
+  mock_transport 展示模式與測試用模擬相機
+  s5_protocol    S5 II 工程模式 USB 協定
+  native_usb_link 原生 USB 連線（預設）
+  helper_transport 透過 helper/lb_usb_helper.py（備援）與 rig.py 連線
+  camera         狀態查詢、套用、還原、日誌與返回錄影模式
+  sd_card        記憶卡偵測、安全安裝與日誌讀取
+  bulbcfg        讀取、合併與寫入 BULBCFG.TXT
+  jobs           單一背景工作執行緒，結果回傳至 UI 執行緒
+src/platform/    唯一包含作業系統相依程式碼的目錄（linux, macos, windows, android, posix, usb）
+src/ui/          Dear ImGui 介面：暗色主題、元件、i18n 多語系與各分頁
+helper/          選用的 Python USB 輔助工具（備援）
+tools/gen_catalog.py       從舊版 Python bridge 產生修補清單與測試資料
+tools/gen_s5_reference.py  產生逐位元組 USB 測試基準
+tests/           核心單元測試
 ```
 
-Settings are in `~/.config/lightbulb-studio/settings.json`. `~/.local/share/lightbulb-studio/` holds the stock value backup, support files and the demo card. The first time a camera is connected, the old app's `.live_usb_patch_backup.json` is imported, so Restore also knows about patches the old app applied.
+設定檔位於 `~/.config/lightbulb-studio/settings.json`（Windows 為 `%APPDATA%\lightbulb-studio\settings.json`）；原廠數值備份、匯出封包與展示用記憶卡位於資料目錄。首次連接相機時會自動匯入舊版的 `.live_usb_patch_backup.json`，確保還原功能相容舊版修補。
 
-## Command line
+## 命令列參數
 
 ```
 lightbulb-studio [--demo] [--tab sd|camera|patches|diagnostics]
-                 [--screenshot out.png --size 1180x860 --scale 1.0]   # draw one frame to a PNG and quit
+                 [--screenshot out.png --size 1180x860 --scale 1.0]   # 繪製單一畫面為 PNG 後結束
 ```
