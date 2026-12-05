@@ -171,7 +171,7 @@ typedef struct {
     uint8_t patch_cnr_otf_c_off;      /* 1 = Post-R2Y CNR OTF_C SW bypass (IM_CNR_OTF_Ctrl_C) */
     uint8_t patch_b2r_hpf_off;        /* 1 = B2R Demosaic HPF (+0x970) bit 0 = 0 */
     uint8_t keep_boot_hook;           /* 1 = arm volatile AF-ON+DISP SD boot hook on OS exit */
-    uint8_t _pad_cfg[1];
+    uint8_t ui_lang;                  /* 0 = English, 1 = Traditional Chinese (default 1) */
 } lantern_settings_t;
 
 typedef struct {

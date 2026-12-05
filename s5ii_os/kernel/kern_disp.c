@@ -20,6 +20,7 @@
 #include <string.h>
 #include "lantern_internal.h"
 #include "lantern_font8x8.h"
+#include "lantern_font_cjk.h"
 
 #define FB_BYTES ((size_t)S5II_PORT2_WIN_W * S5II_PORT2_WIN_H)
 #define PREV_FB_OFFSET 0x00060000UL /* 384 KiB offset inside 1 MiB region */
@@ -108,6 +109,61 @@ void kern_disp_draw_rect(int x, int y, int w, int h, uint8_t color)
     kern_disp_fill_rect(x + w - 1, y, 1, h, color);
 }
 
+static const lantern_cjk_glyph_t *find_cjk_glyph(uint32_t cp)
+{
+    int lo = 0, hi = (int)LANTERN_FONT_CJK_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        uint32_t m = g_lantern_font_cjk[mid].cp;
+        if (m == cp) return &g_lantern_font_cjk[mid];
+        if (m < cp) lo = mid + 1; else hi = mid - 1;
+    }
+    return NULL;
+}
+
+/* Decode one UTF-8 sequence starting with lead byte `ch`; advances *ps. */
+static uint32_t utf8_decode(unsigned char ch, const char **ps)
+{
+    const unsigned char *p = (const unsigned char *)*ps;
+    int extra;
+    uint32_t cp;
+    if ((ch & 0xE0U) == 0xC0U)      { extra = 1; cp = ch & 0x1FU; }
+    else if ((ch & 0xF0U) == 0xE0U) { extra = 2; cp = ch & 0x0FU; }
+    else if ((ch & 0xF8U) == 0xF0U) { extra = 3; cp = ch & 0x07U; }
+    else return 0xFFFFFFFFU;
+    for (int i = 0; i < extra; i++) {
+        if ((p[i] & 0xC0U) != 0x80U) { *ps = (const char *)(p + i); return 0xFFFFFFFFU; }
+        cp = (cp << 6) | (p[i] & 0x3FU);
+    }
+    *ps = (const char *)(p + extra);
+    return cp;
+}
+
+static int draw_cjk_glyph(int cx, int y, const lantern_cjk_glyph_t *g,
+                          uint8_t fg, uint8_t bg, int sx, int sy)
+{
+    int rows, step, gsx, gsy;
+    if (sy == 1) { rows = 8; step = 2; gsx = sx; gsy = 1; }
+    else { rows = 16; step = 1; gsx = (sy >= 3) ? 2 : 1; gsy = sy / 2; }
+    for (int r = 0; r < rows; r++) {
+        uint16_t bits = g->rows[r * step];
+        for (int col = 0; col < 16; col++) {
+            bool on = (bits & (0x8000U >> col)) != 0;
+            if (!on && bg == LCOL_TRANSP) continue;
+            uint8_t pix = on ? fg : bg;
+            int px0 = cx + col * gsx;
+            int py0 = y + r * gsy;
+            if (gsx == 1 && gsy == 1) {
+                if (px0 >= 0 && px0 < S5II_PORT2_WIN_W && py0 >= 0 && py0 < S5II_PORT2_WIN_H)
+                    g_backbuf[(size_t)py0 * S5II_PORT2_WIN_W + px0] = pix;
+            } else {
+                kern_disp_fill_rect(px0, py0, gsx, gsy, pix);
+            }
+        }
+    }
+    return 16 * gsx;
+}
+
 void kern_disp_draw_text_ex(int x, int y, const char *s, uint8_t fg, uint8_t bg, int sx, int sy)
 {
     if (!g_backbuf || !s) return;
@@ -123,6 +179,15 @@ void kern_disp_draw_text_ex(int x, int y, const char *s, uint8_t fg, uint8_t bg,
             cx = x;
             y += 9 * sy;
             continue;
+        }
+        if (ch >= 0x80) {
+            uint32_t cp = utf8_decode(ch, &s);
+            const lantern_cjk_glyph_t *g = (cp <= 0xFFFFU) ? find_cjk_glyph(cp) : NULL;
+            if (g) {
+                cx += draw_cjk_glyph(cx, y, g, fg, bg, sx, sy);
+                continue;
+            }
+            ch = '?';
         }
         if (ch < 0x20 || ch > 0x7F)
             ch = '?';

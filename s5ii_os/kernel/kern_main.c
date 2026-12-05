@@ -435,7 +435,8 @@ int kern_settings_save_sd(void)
         "doom_warp_e1m1=%u\n"
         "doom_keymap=%u\n"
         "wad_keep_cached=%u\n"
-        "auto_shutdown_min=%u\n",
+        "auto_shutdown_min=%u\n"
+        "ui_lang=%u\n",
         (unsigned)g_settings.audio_enabled,
         (unsigned)g_settings.speaker_vol,
         (unsigned)g_settings.hide_gr1,
@@ -452,7 +453,8 @@ int kern_settings_save_sd(void)
         (unsigned)g_settings.doom_warp_e1m1,
         (unsigned)g_settings.doom_keymap,
         (unsigned)g_settings.wad_keep_cached,
-        (unsigned)g_settings.auto_shutdown_min);
+        (unsigned)g_settings.auto_shutdown_min,
+        (unsigned)g_settings.ui_lang);
     if (n <= 0 || (size_t)n >= CFG_BUF_BYTES) return -1;
 
     /* Dynamically persist every registered built-in & SD-loaded patch choice */
@@ -546,6 +548,7 @@ int kern_settings_load_sd(void)
         else if (strcmp(k, "doom_keymap") == 0)              s.doom_keymap              = v ? 1U : 0U;
         else if (strcmp(k, "wad_keep_cached") == 0)          s.wad_keep_cached          = v ? 1U : 0U;
         else if (strcmp(k, "auto_shutdown_min") == 0)        s.auto_shutdown_min        = (uint8_t)v;
+        else if (strcmp(k, "ui_lang") == 0)                  s.ui_lang                  = v ? 1U : 0U;
     }
     uint32_t t0 = kern_time_ms();
     uint32_t problems0 = kern_patches_problem_count();
@@ -1320,6 +1323,7 @@ void lantern_kernel_boot_common(uint64_t loaded_bytes, uint64_t param0)
     g_settings.tdnr_keep_on_exit = 0U;                /* Restore stock on full exit */
     g_settings.keep_boot_hook    = 1U;                /* v1.3: Auto-arm AF-ON+DISP SD reboot on manual UI exit */
     g_settings.show_isp_bar      = 1U;
+    g_settings.ui_lang           = 1U;                /* Default Traditional Chinese */
     rebuild_active_theme();
 
     uint32_t dur_sec = (uint32_t)(param0 & LANTERN_PARAM_DUR_MASK);
@@ -1389,7 +1393,9 @@ void lantern_kernel_boot_common(uint64_t loaded_bytes, uint64_t param0)
         const lantern_theme_t *th = kern_get_theme();
         kern_disp_clear(th->bg);
         kern_disp_draw_text_ex(16, 8, LANTERN_VERSION_STR, th->fg, LCOL_TRANSP, 2, 2);
-        kern_disp_draw_text_ex(40, 200, "Loading settings and patches from the SD card...", th->fg, LCOL_TRANSP, 1, 2);
+        kern_disp_draw_text_ex(40, 200,
+            os_tr("Loading settings and patches from the SD card...", "正在從 SD 記憶卡載入設定與修補..."),
+            th->fg, LCOL_TRANSP, 1, 2);
         kern_disp_commit();
     }
     /* Auto-load saved user config from \DATA\BULBCFG.TXT if present on SD card */
@@ -1398,7 +1404,9 @@ void lantern_kernel_boot_common(uint64_t loaded_bytes, uint64_t param0)
     home_ui_init();
     if (kern_patches_problem_count() != boot_problems0) {
         char note[96];
-        snprintf(note, sizeof(note), "Saved patch failed: %s", kern_patches_last_note());
+        snprintf(note, sizeof(note), "%s%s",
+                 os_tr("Saved patch failed: ", "已儲存修補套用失敗："),
+                 kern_patches_last_note());
         home_ui_set_banner(note, kern_get_theme()->err);
     }
     home_ui_render();

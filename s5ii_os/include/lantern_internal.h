@@ -243,6 +243,9 @@ void     home_ui_tick(void);
 void     home_ui_render(void);
 bool     home_ui_is_idle(void);
 
+static inline bool os_is_zh(void) { return kern_get_settings()->ui_lang != 0U; }
+static inline const char *os_tr(const char *en, const char *zh) { return os_is_zh() ? zh : en; }
+
 /* ---------- Host-Test HAL ---------- */
 #ifdef LANTERN_HOST_TEST
 uint16_t kern_patches_host_read_tdnr0(void);

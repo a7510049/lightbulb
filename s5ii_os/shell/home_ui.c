@@ -31,16 +31,16 @@ static uint32_t g_banner_until_ms = 0;
 static const char *status_name(mod_status_t st)
 {
     switch (st) {
-        case MOD_IDLE:         return "READY";
-        case MOD_STARTING:     return "STARTING";
-        case MOD_RUNNING:      return "RUNNING";
-        case MOD_STOPPING:     return "STOPPING";
-        case MOD_SETTLED:      return "SETTLED";
-        case MOD_RECLAIMABLE:  return "RECLAIM";
-        case MOD_DEGRADED:     return "DEGRADED";
-        case MOD_RESULT_READY: return "RESULT";
-        case MOD_FAILED:       return "FAILED";
-        default:               return "UNKNOWN";
+        case MOD_IDLE:         return os_tr("READY", "就緒");
+        case MOD_STARTING:     return os_tr("STARTING", "啟動中");
+        case MOD_RUNNING:      return os_tr("RUNNING", "執行中");
+        case MOD_STOPPING:     return os_tr("STOPPING", "停止中");
+        case MOD_SETTLED:      return os_tr("SETTLED", "已完成");
+        case MOD_RECLAIMABLE:  return os_tr("RECLAIM", "可回收");
+        case MOD_DEGRADED:     return os_tr("DEGRADED", "降級");
+        case MOD_RESULT_READY: return os_tr("RESULT", "有結果");
+        case MOD_FAILED:       return os_tr("FAILED", "失敗");
+        default:               return os_tr("UNKNOWN", "未知");
     }
 }
 
@@ -57,11 +57,41 @@ static uint8_t status_color(const lantern_theme_t *th, mod_status_t st)
 
 static const char *cat_label(uint8_t cat)
 {
-    if (cat == LANTERN_MOD_CAT_CAMERA)   return "CAMERA";
-    if (cat == LANTERN_MOD_CAT_RESEARCH) return "DEV TOOL";
-    if (cat == LANTERN_MOD_CAT_GAME)     return "GAME";
-    if (cat == LANTERN_MOD_CAT_SYSTEM)   return "SYSTEM";
-    return "MODULE";
+    if (cat == LANTERN_MOD_CAT_CAMERA)   return os_tr("CAMERA", "相機");
+    if (cat == LANTERN_MOD_CAT_RESEARCH) return os_tr("DEV TOOL", "開發工具");
+    if (cat == LANTERN_MOD_CAT_GAME)     return os_tr("GAME", "遊戲");
+    if (cat == LANTERN_MOD_CAT_SYSTEM)   return os_tr("SYSTEM", "系統");
+    return os_tr("MODULE", "模組");
+}
+
+static const char *mod_display_name(const lantern_module_t *m)
+{
+    if (!m) return "";
+    if (!os_is_zh()) return m->name;
+    switch (m->id) {
+        case 0U: return "研究工作台";
+        case 1U: return "時序與擷取檢視器";
+        case 2U: return "毀滅戰士 (Doom)";
+        case 3U: return "系統設定";
+        case 5U: return "相機修補";
+        default: return m->name;
+    }
+}
+
+static void copy_utf8_trunc(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0U) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t i = 0;
+    while (src[i] && i + 1U < cap) {
+        unsigned char c = (unsigned char)src[i];
+        size_t clen = (c < 0x80U) ? 1U : ((c & 0xE0U) == 0xC0U) ? 2U : ((c & 0xF0U) == 0xE0U) ? 3U : 4U;
+        if (i + clen >= cap) break;
+        for (size_t k = 0; k < clen && src[i + k]; k++)
+            dst[i + k] = src[i + k];
+        i += clen;
+    }
+    dst[i] = '\0';
 }
 
 /* Collect registry indices belonging to the active tab, ordered cleanly so
@@ -113,8 +143,7 @@ bool home_ui_is_idle(void)
 void home_ui_set_banner(const char *msg, uint8_t color)
 {
     if (!msg) return;
-    strncpy(g_banner, msg, sizeof(g_banner) - 1);
-    g_banner[sizeof(g_banner) - 1] = '\0';
+    copy_utf8_trunc(g_banner, sizeof(g_banner), msg);
     g_banner_color    = color;
     g_banner_until_ms = kern_time_ms() + 8000U;
 }
@@ -163,12 +192,12 @@ void home_ui_render(void)
     bool cam_active = (g_tab == HOME_TAB_CAMERA);
     kern_disp_fill_rect(18, 56, 336, 30, cam_active ? th->sel_bg : th->panel_bg);
     kern_disp_draw_rect(18, 56, 336, 30, cam_active ? th->sel_border : th->border);
-    kern_disp_draw_text_ex(110, ty_tab, "CAMERA & OS",
+    kern_disp_draw_text_ex(os_is_zh() ? 142 : 110, ty_tab, os_tr("CAMERA & OS", "相機與系統"),
                            cam_active ? th->sel_fg : th->fg_dim, LCOL_TRANSP, 1, sy_sub);
 
     kern_disp_fill_rect(366, 56, 336, 30, !cam_active ? th->sel_bg : th->panel_bg);
     kern_disp_draw_rect(366, 56, 336, 30, !cam_active ? th->sel_border : th->border);
-    kern_disp_draw_text_ex(462, ty_tab, "DEV TOOLS",
+    kern_disp_draw_text_ex(os_is_zh() ? 500 : 462, ty_tab, os_tr("DEV TOOLS", "開發工具"),
                            !cam_active ? th->sel_fg : th->fg_dim, LCOL_TRANSP, 1, sy_sub);
 
     /* --- Live ISP Telemetry Strip or Alert Banner (y=92..120) --- */
@@ -224,7 +253,7 @@ void home_ui_render(void)
                         ((m->category == LANTERN_MOD_CAT_CAMERA)   ? th->ok :
                          (m->category == LANTERN_MOD_CAT_RESEARCH) ? th->accent :
                          (m->category == LANTERN_MOD_CAT_GAME)     ? th->warn : th->fg_dim);
-        kern_disp_draw_text_ex(card_x + 14, cur_y + 10, m->name, fg, LCOL_TRANSP, sx_tit, 2);
+        kern_disp_draw_text_ex(card_x + 14, cur_y + 10, mod_display_name(m), fg, LCOL_TRANSP, sx_tit, 2);
 
         kern_disp_draw_text_ex(card_x + 440, cur_y + (cfg->ui_large_font ? 14 : 18), cat_label(m->category),
                                cat_c, LCOL_TRANSP, 1, sy_sub);
@@ -240,9 +269,8 @@ void home_ui_render(void)
         const char *sum = kern_module_summary(reg_idx);
         const char *err = kern_module_last_error(reg_idx);
         const char *line = (st == MOD_FAILED && err && err[0]) ? err : (sum ? sum : "");
-        char trunc[76];
-        strncpy(trunc, line, sizeof(trunc) - 1);
-        trunc[sizeof(trunc) - 1] = '\0';
+        char trunc[96];
+        copy_utf8_trunc(trunc, sizeof(trunc), line);
         kern_disp_draw_text_ex(card_x + 14, cur_y + (card_h >= 90 ? 54 : 42), trunc,
                                (st == MOD_FAILED && !sel) ? th->err : dim,
                                LCOL_TRANSP, 1, sy_sub);
@@ -256,18 +284,25 @@ void home_ui_render(void)
     kern_disp_draw_rect(sx, sy, sw, sh, shut_sel ? th->sel_border : th->border);
     if (shut_sel)
         kern_disp_draw_rect(sx + 1, sy + 1, sw - 2, sh - 2, th->sel_border);
-    kern_disp_draw_text_ex(sx + 16, sy + 10, "EXIT LIGHTBULB OS (UNLOAD TO STOCK)",
+    kern_disp_draw_text_ex(sx + 16, sy + 10,
+                           os_tr("EXIT LIGHTBULB OS (UNLOAD TO STOCK)", "結束 LIGHTBULB OS（安全卸載）"),
                            LCOL_WHITE, LCOL_TRANSP, sx_tit, 2);
     kern_disp_draw_text_ex(sx + 16, sy + 36,
-                           "Power Switch works anytime in BG-OSAL; tap to unload cleanly",
-                           shut_sel ? LCOL_CREAM : LCOL_OFFWHITE, LCOL_TRANSP, 1, 1);
+                           os_tr("Power Switch works anytime in BG-OSAL; tap to unload cleanly",
+                                 "隨時可用電源開關關機；按此安全卸載回原廠介面"),
+                           shut_sel ? LCOL_CREAM : LCOL_OFFWHITE, LCOL_TRANSP, 1, os_is_zh() ? 2 : 1);
 
     /* --- Bottom Help Bar (y=432..480) --- */
     kern_disp_fill_rect(0, 432, 720, 48, th->header_bg);
     kern_disp_fill_rect(0, 432, 720, 1, th->border);
-    char foot[96];
-    snprintf(foot, sizeof(foot), "L/R:Tab  U/D:Select  SET:Open  %s:Hide/Show",
-             kern_toggle_hotkey_label(cfg->toggle_hotkey));
+    char foot[128];
+    if (os_is_zh()) {
+        snprintf(foot, sizeof(foot), "左右:分頁  上下:選擇  SET:開啟  %s:隱藏/顯示",
+                 kern_toggle_hotkey_label(cfg->toggle_hotkey));
+    } else {
+        snprintf(foot, sizeof(foot), "L/R:Tab  U/D:Select  SET:Open  %s:Hide/Show",
+                 kern_toggle_hotkey_label(cfg->toggle_hotkey));
+    }
     kern_disp_draw_text_ex(14, ty_ft, foot, th->fg_dim, LCOL_TRANSP, 1, sy_sub);
 
     kern_disp_commit();

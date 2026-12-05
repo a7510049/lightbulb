@@ -23,76 +23,116 @@
 #include <stdio.h>
 #include "lantern_mod.h"
 
-#define SET_ROW_COUNT    16
+#define SET_ROW_COUNT    17
 #define SET_VISIBLE_ROWS  9
 
 static const lantern_svc_table_t *g_svc = NULL;
 static mod_status_t g_status = MOD_IDLE;
 static int          g_sel    = 0;
 static int          g_scroll = 0;
-static char         g_summary[64] = "Themes, Opacity, Toggle, Audio, SD Cfg";
-static char         g_save_msg[48] = "SET: Save \\DATA\\BULBCFG.TXT";
+static char         g_summary[64] = "主題、透明度、快捷鍵、語言、SD 設定";
+static char         g_save_msg[64] = "";
+
+static inline const char *s_tr(const lantern_settings_t *s, const char *en, const char *zh)
+{
+    return (s && s->ui_lang) ? zh : en;
+}
 
 static void settings_format_val(const lantern_settings_t *s, int row, char *buf, size_t cap)
 {
+    bool zh = (s && s->ui_lang);
     switch (row) {
-        case 0: snprintf(buf, cap, "%s", s->audio_enabled ? "ON (48kHz 2ch)" : "OFF (Muted)"); break;
+        case 0: snprintf(buf, cap, "%s", s->audio_enabled ? s_tr(s, "ON (48kHz 2ch)", "開啟 (48kHz 雙聲道)")
+                                                          : s_tr(s, "OFF (Muted)", "關閉 (靜音)")); break;
         case 1: snprintf(buf, cap, "%u / 6", (unsigned)s->speaker_vol); break;
-        case 2: snprintf(buf, cap, "%s", s->hide_gr1 ? "HIDDEN (No Hist)" : "VISIBLE (Stock)"); break;
-        case 3: snprintf(buf, cap, "%s", s->ui_large_font ? "LARGE (8x16)" : "COMPACT (8x8)"); break;
+        case 2: snprintf(buf, cap, "%s", s->hide_gr1 ? s_tr(s, "HIDDEN (No Hist)", "隱藏 (無直方圖)")
+                                                     : s_tr(s, "VISIBLE (Stock)", "顯示 (原廠)")); break;
+        case 3: snprintf(buf, cap, "%s", s->ui_large_font ? s_tr(s, "LARGE (8x16)", "大字體 (8x16)")
+                                                          : s_tr(s, "COMPACT (8x8)", "精簡字體 (8x8)")); break;
         case 4: {
-            static const char *const tn[LTHEME_COUNT] = {
+            static const char *const tn_en[LTHEME_COUNT] = {
                 "CLEAN AMOLED", "STUDIO NORD", "WARM TUNGSTEN",
                 "FOREST NIGHT", "MONOCHROME", "ASTRO RED"
             };
-            snprintf(buf, cap, "%s", tn[s->theme_id < LTHEME_COUNT ? s->theme_id : 0]);
+            static const char *const tn_zh[LTHEME_COUNT] = {
+                "純黑 AMOLED", "北歐暗灰", "暖色鎢絲燈",
+                "夜林深綠", "單色高對比", "天文紅光"
+            };
+            uint8_t idx = s->theme_id < LTHEME_COUNT ? s->theme_id : 0;
+            snprintf(buf, cap, "%s", zh ? tn_zh[idx] : tn_en[idx]);
             break;
         }
         case 5: {
-            static const char *const bn[LBG_COUNT] = {
+            static const char *const bn_en[LBG_COUNT] = {
                 "SOLID BLACK 100%", "DARK TINT 70%", "SEMI-TRANS 50%",
                 "LIGHT TINT 35%", "CLEAR OVERLAY 0%"
             };
-            snprintf(buf, cap, "%s", bn[s->bg_mode < LBG_COUNT ? s->bg_mode : 0]);
+            static const char *const bn_zh[LBG_COUNT] = {
+                "純黑不透明 100%", "深色遮罩 70%", "半透明 50%",
+                "微透明 35%", "全透明疊加 0%"
+            };
+            uint8_t idx = s->bg_mode < LBG_COUNT ? s->bg_mode : 0;
+            snprintf(buf, cap, "%s", zh ? bn_zh[idx] : bn_en[idx]);
             break;
         }
         case 6: {
-            static const char *const an[LACCENT_COUNT] = {
+            static const char *const an_en[LACCENT_COUNT] = {
                 "THEME DEFAULT", "CYAN", "YELLOW", "GREEN", "ORANGE", "RED", "WHITE"
             };
-            snprintf(buf, cap, "%s", an[s->accent_override < LACCENT_COUNT ? s->accent_override : 0]);
+            static const char *const an_zh[LACCENT_COUNT] = {
+                "跟隨主題", "青色", "黃色", "綠色", "橘色", "紅色", "白色"
+            };
+            uint8_t idx = s->accent_override < LACCENT_COUNT ? s->accent_override : 0;
+            snprintf(buf, cap, "%s", zh ? an_zh[idx] : an_en[idx]);
             break;
         }
         case 7: {
-            static const char *const hn[LTOGGLE_COUNT] = {
+            static const char *const hn_en[LTOGGLE_COUNT] = {
                 "AF-ON HOLD (0.5s)", "DISP+Q CHORD", "Q HOLD (0.6s)",
                 "DISP HOLD (0.6s)", "AF-ON+DISP", "PLAY HOLD (0.6s)", "SET HOLD (0.6s)"
             };
-            snprintf(buf, cap, "%s", hn[s->toggle_hotkey < LTOGGLE_COUNT ? s->toggle_hotkey : 0]);
+            static const char *const hn_zh[LTOGGLE_COUNT] = {
+                "長按 AF-ON (0.5s)", "同時按 DISP+Q", "長按 Q (0.6s)",
+                "長按 DISP (0.6s)", "同時按 AF-ON+DISP", "長按播放鍵 (0.6s)", "長按 SET (0.6s)"
+            };
+            uint8_t idx = s->toggle_hotkey < LTOGGLE_COUNT ? s->toggle_hotkey : 0;
+            snprintf(buf, cap, "%s", zh ? hn_zh[idx] : hn_en[idx]);
             break;
         }
         case 8:
-            snprintf(buf, cap, "%s", s->show_isp_bar ? "ON (ISP+IMX410)" : "OFF (Classic)");
+            snprintf(buf, cap, "%s", s->show_isp_bar ? s_tr(s, "ON (ISP+IMX410)", "開啟 (ISP+IMX410)")
+                                                     : s_tr(s, "OFF (Classic)", "關閉 (精簡)"));
             break;
         case 9: {
-            static const char *const cn[LCHORD_COUNT] = {
+            static const char *const cn_en[LCHORD_COUNT] = {
                 "DISP+Q or Q-HOLD", "DISP+Q ONLY", "Q-HOLD ONLY"
             };
-            snprintf(buf, cap, "%s", cn[s->home_chord_mode < LCHORD_COUNT ? s->home_chord_mode : 0]);
+            static const char *const cn_zh[LCHORD_COUNT] = {
+                "DISP+Q 或長按 Q", "僅 DISP+Q", "僅長按 Q"
+            };
+            uint8_t idx = s->home_chord_mode < LCHORD_COUNT ? s->home_chord_mode : 0;
+            snprintf(buf, cap, "%s", zh ? cn_zh[idx] : cn_en[idx]);
             break;
         }
-        case 10: snprintf(buf, cap, "%s", s->doom_warp_e1m1 ? "E1M1 DIRECT" : "TITLE SCREEN"); break;
-        case 11: snprintf(buf, cap, "%s", s->doom_keymap ? "B: DISP=Fire Q=Use" : "A: AF-ON=Fire SET=Use"); break;
-        case 12: snprintf(buf, cap, "%s", s->wad_keep_cached ? "KEEP IN RAM (Fast)" : "RELOAD EACH RUN"); break;
+        case 10: snprintf(buf, cap, "%s", s->doom_warp_e1m1 ? s_tr(s, "E1M1 DIRECT", "直接進入 E1M1")
+                                                            : s_tr(s, "TITLE SCREEN", "標題畫面")); break;
+        case 11: snprintf(buf, cap, "%s", s->doom_keymap ? s_tr(s, "B: DISP=Fire Q=Use", "B: DISP開火 Q使用")
+                                                         : s_tr(s, "A: AF-ON=Fire SET=Use", "A: AF-ON開火 SET使用")); break;
+        case 12: snprintf(buf, cap, "%s", s->wad_keep_cached ? s_tr(s, "KEEP IN RAM (Fast)", "快取於 RAM (快速)")
+                                                             : s_tr(s, "RELOAD EACH RUN", "每次重新載入")); break;
         case 13:
-            if (s->auto_shutdown_min == 0) snprintf(buf, cap, "OFF (Unlimited)");
-            else snprintf(buf, cap, "%u MIN", (unsigned)s->auto_shutdown_min);
+            if (s->auto_shutdown_min == 0) snprintf(buf, cap, "%s", s_tr(s, "OFF (Unlimited)", "關閉 (不限時)"));
+            else snprintf(buf, cap, zh ? "%u 分鐘" : "%u MIN", (unsigned)s->auto_shutdown_min);
             break;
         case 14:
-            snprintf(buf, cap, "%s", s->keep_boot_hook ? "AF-ON+DISP (SD)" : "OFF (Full Unload)");
+            snprintf(buf, cap, "%s", s->keep_boot_hook ? s_tr(s, "AF-ON+DISP (SD)", "AF-ON+DISP (SD 重啟)")
+                                                       : s_tr(s, "OFF (Full Unload)", "關閉 (完全卸載)"));
             break;
         case 15:
-            snprintf(buf, cap, "%s", g_save_msg);
+            snprintf(buf, cap, "%s", zh ? "繁體中文" : "English");
+            break;
+        case 16:
+            snprintf(buf, cap, "%s", g_save_msg[0] ? g_save_msg : s_tr(s, "SET: Save BULBCFG.TXT", "按 SET 儲存 BULBCFG.TXT"));
             break;
         default: buf[0] = '\0'; break;
     }
@@ -129,10 +169,13 @@ static void settings_adjust(int row, int dir)
             s.keep_boot_hook = s.keep_boot_hook ? 0U : 1U;
             break;
         case 15:
+            s.ui_lang = s.ui_lang ? 0U : 1U;
+            break;
+        case 16:
             if (g_svc->settings_save_sd) {
                 int rc = g_svc->settings_save_sd();
-                snprintf(g_save_msg, sizeof(g_save_msg),
-                         rc == 0 ? "SAVED \\DATA\\BULBCFG.TXT!" : "SAVE ERR (rc=%d)", rc);
+                if (rc == 0) snprintf(g_save_msg, sizeof(g_save_msg), "%s", s_tr(&s, "SAVED BULBCFG.TXT!", "已儲存 BULBCFG.TXT！"));
+                else         snprintf(g_save_msg, sizeof(g_save_msg), s.ui_lang ? "儲存失敗 (rc=%d)" : "SAVE ERR (rc=%d)", rc);
             }
             return;
         default: break;
@@ -141,11 +184,15 @@ static void settings_adjust(int row, int dir)
     /* Auto-persist settings to \DATA\BULBCFG.TXT immediately on every change! */
     if (g_svc->settings_save_sd) {
         int src = g_svc->settings_save_sd();
-        snprintf(g_save_msg, sizeof(g_save_msg),
-                 src == 0 ? "AUTO-SAVED TO SD!" : "SAVE ERR (rc=%d)", src);
+        if (src == 0) snprintf(g_save_msg, sizeof(g_save_msg), "%s", s_tr(&s, "AUTO-SAVED TO SD!", "已自動儲存至 SD 卡！"));
+        else          snprintf(g_save_msg, sizeof(g_save_msg), s.ui_lang ? "儲存失敗 (rc=%d)" : "SAVE ERR (rc=%d)", src);
     }
-    snprintf(g_summary, sizeof(g_summary), "Theme:%u | BG:%u | Tog:%u",
-             (unsigned)s.theme_id, (unsigned)s.bg_mode, (unsigned)s.toggle_hotkey);
+    if (s.ui_lang)
+        snprintf(g_summary, sizeof(g_summary), "主題:%u | 背景:%u | 語言:繁中",
+                 (unsigned)s.theme_id, (unsigned)s.bg_mode);
+    else
+        snprintf(g_summary, sizeof(g_summary), "Theme:%u | BG:%u | Tog:%u",
+                 (unsigned)s.theme_id, (unsigned)s.bg_mode, (unsigned)s.toggle_hotkey);
 }
 
 static void settings_sync_scroll(void)
@@ -161,6 +208,7 @@ static void settings_render(void)
     if (!g_svc || !g_svc->disp_clear) return;
     const lantern_theme_t    *th = g_svc->get_theme();
     const lantern_settings_t *s  = g_svc->get_settings();
+    bool zh = (s && s->ui_lang);
     settings_sync_scroll();
 
     int sy_font = s->ui_large_font ? 2 : 1;
@@ -171,7 +219,7 @@ static void settings_render(void)
     /* Header (y=0..46) */
     g_svc->disp_fill_rect(0, 0, 720, 46, th->header_bg);
     g_svc->disp_fill_rect(0, 46, 720, 1, th->border);
-    g_svc->disp_draw_text_ex(16, 8, "LIGHTBULB SETTINGS", th->fg, LCOL_TRANSP, 2, 2);
+    g_svc->disp_draw_text_ex(16, 8, s_tr(s, "LIGHTBULB SETTINGS", "LIGHTBULB 系統設定"), th->fg, LCOL_TRANSP, 2, 2);
 
     char pg[24];
     snprintf(pg, sizeof(pg), "%d / %d", g_sel + 1, SET_ROW_COUNT);
@@ -192,7 +240,7 @@ static void settings_render(void)
                                  LCOL_TRANSP, 1, sy_font);
     }
 
-    static const char *const k_labels[SET_ROW_COUNT] = {
+    static const char *const k_labels_en[SET_ROW_COUNT] = {
         "Doom Audio SFX",
         "Speaker Volume",
         "Camera HUD / Histograms",
@@ -208,7 +256,27 @@ static void settings_render(void)
         "Doom WAD RAM Cache",
         "Auto-Shutdown Timer",
         "On-Demand Boot Hook",
+        "UI Language",
         "Save Config to SD",
+    };
+    static const char *const k_labels_zh[SET_ROW_COUNT] = {
+        "Doom 音效輸出",
+        "揚聲器音量",
+        "相機原廠 HUD / 直方圖",
+        "介面字體大小",
+        "色彩主題",
+        "背景透明度",
+        "自訂強調色",
+        "隱藏/顯示 OS 快捷鍵",
+        "主畫面即時 ISP 狀態列",
+        "返回主畫面組合鍵",
+        "Doom 啟動模式",
+        "Doom 按鍵配置",
+        "Doom WAD 記憶體快取",
+        "自動卸載計時器",
+        "AF-ON+DISP 快捷重啟",
+        "介面語言 (Language)",
+        "儲存設定至 SD 記憶卡",
     };
 
     for (int vis = 0; vis < SET_VISIBLE_ROWS; vis++) {
@@ -219,10 +287,10 @@ static void settings_render(void)
         g_svc->disp_fill_rect(18, y, 672, 34, sel ? th->sel_bg : th->card_bg);
         g_svc->disp_draw_rect(18, y, 672, 34, sel ? th->sel_border : th->border);
 
-        char val[48];
+        char val[64];
         settings_format_val(s, i, val, sizeof(val));
 
-        g_svc->disp_draw_text_ex(28, y + ty_off, k_labels[i],
+        g_svc->disp_draw_text_ex(28, y + ty_off, zh ? k_labels_zh[i] : k_labels_en[i],
                                  sel ? th->sel_fg : th->fg, LCOL_TRANSP, 1, sy_font);
         g_svc->disp_draw_text_ex(378, y + ty_off, val,
                                  sel ? th->sel_fg : th->accent, LCOL_TRANSP, 1, sy_font);
@@ -242,7 +310,8 @@ static void settings_render(void)
     g_svc->disp_fill_rect(0, 434, 720, 46, th->header_bg);
     g_svc->disp_fill_rect(0, 434, 720, 1, th->border);
     g_svc->disp_draw_text_ex(16, s->ui_large_font ? 449 : 453,
-        "U/D: Scroll   L/R or SET: Change   Q: Back Home",
+        s_tr(s, "U/D: Scroll   L/R or SET: Change   Q: Back Home",
+                "上下:捲動   左右/SET:變更   Q:返回主畫面"),
         th->fg_dim, LCOL_TRANSP, 1, sy_font);
 
     g_svc->disp_commit();
@@ -257,7 +326,7 @@ static int settings_start(const lantern_svc_table_t *svc)
     }
     g_sel    = 0;
     g_scroll = 0;
-    snprintf(g_save_msg, sizeof(g_save_msg), "SET: Save \\DATA\\BULBCFG.TXT");
+    g_save_msg[0] = '\0';
     g_svc->disp_acquire(NULL, NULL);
     g_status = MOD_RUNNING;
     settings_render();
