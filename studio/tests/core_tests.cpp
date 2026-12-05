@@ -1296,6 +1296,30 @@ static void test_log_and_jobs() {
   CHECK(!ec && !fs::exists(dir));
 }
 
+static void test_settings_language() {
+  Settings def;
+#ifdef _WIN32
+  CHECK(def.language == "zh-TW");
+#else
+  CHECK(def.language == "en");
+#endif
+  // Save & load round-trip without clobbering any existing user settings file.
+  fs::path p = Settings::file();
+  std::error_code ec;
+  bool had = fs::exists(p, ec);
+  std::string old = had ? read_file(p) : "";
+  Settings s;
+  s.language = "zh-TW";
+  CHECK(bool(s.save()));
+  Settings loaded = Settings::load();
+  CHECK(loaded.language == "zh-TW");
+  s.language = "en";
+  CHECK(bool(s.save()));
+  CHECK(Settings::load().language == "en");
+  if (had) write_file(p, old);
+  else fs::remove(p, ec);
+}
+
 int main() {
   struct { const char* name; void (*fn)(); } tests[] = {
       {"activity log file and job details", test_log_and_jobs},
@@ -1325,6 +1349,7 @@ int main() {
       {"native USB: op 0x75 only when op 0x48 reads are off", test_native_link_no48},
       {"native USB: a lost reply does not restart a block write", test_write_block_resumes},
       {"commit program read back once per USB session", test_commit_program_once_per_session},
+      {"settings language default and persistence", test_settings_language},
   };
   for (auto& t : tests) {
     int before = g_fail;

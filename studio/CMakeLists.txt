@@ -151,7 +151,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(lb_core PUBLIC Threads::Threads)
 target_compile_definitions(lb_core PRIVATE LB_VERSION="${PROJECT_VERSION}")
 if(MSVC)
-  target_compile_options(lb_core PRIVATE /W4)
+  target_compile_options(lb_core PRIVATE /W4 /utf-8)
 else()
   target_compile_options(lb_core PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -183,6 +183,7 @@ endif()
 set(LB_APP_SOURCES
   src/main.cpp
   src/ui/app.cpp
+  src/ui/i18n.cpp
   src/ui/theme.cpp
   src/ui/widgets.cpp
   src/ui/updates_ui.cpp
@@ -205,6 +206,9 @@ else()
 endif()
 target_link_libraries(${LB_APP_TARGET} PRIVATE lb_core imgui SDL3::SDL3)
 target_compile_definitions(${LB_APP_TARGET} PRIVATE LB_VERSION="${PROJECT_VERSION}")
+if(MSVC)
+  target_compile_options(${LB_APP_TARGET} PRIVATE /utf-8)
+endif()
 # Release builds may replace themselves with a newer release. Your own builds only tell you about it.
 option(LB_SELF_UPDATE "Let the app install its own updates (official releases)" OFF)
 if(LB_SELF_UPDATE)

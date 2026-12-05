@@ -5,6 +5,7 @@
 #include "imgui.h"
 #include "platform/platform.h"
 #include "ui/app.h"
+#include "ui/i18n.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
@@ -15,7 +16,7 @@ namespace fs = std::filesystem;
 void App::check_updates() {
   checking_updates_ = updates_checked_ = true;
   last_update_check_ = Clock::now();
-  net_.submit("Checking for updates", [this](JobContext& ctx) -> Status {
+  net_.submit(tr("Checking for updates", "正在檢查更新"), [this](JobContext& ctx) -> Status {
     auto r = check_releases(platform::http_download, platform::data_dir());
     std::string have = downloaded_os_version();
     ctx.post([this, r, have]() mutable {
@@ -39,7 +40,7 @@ void App::check_updates() {
 void App::fetch_os() {
   if (os_busy_ || !releases_.os || (!os_version_.empty() && !version_newer(releases_.os->version, os_version_))) return;
   os_busy_ = true;
-  net_.submit("Downloading Lightbulb OS", [this, rel = *releases_.os](JobContext& ctx) -> Status {
+  net_.submit(tr("Downloading Lightbulb OS", "正在下載 Lightbulb OS"), [this, rel = *releases_.os](JobContext& ctx) -> Status {
     Status s = download_os(rel, platform::http_download);
     if (s) log_ok("Lightbulb OS " + rel.version + " downloaded and checked");
     else log_warn("Lightbulb OS download: " + s.error());
@@ -64,11 +65,11 @@ void App::use_downloaded_os() {
   if (releases_.os) fetch_os();
   else if (!checking_updates_) {
     checking_updates_ = true;
-    net_.submit("Checking for updates ", [this](JobContext& ctx) -> Status {
+    net_.submit(tr("Checking for updates ", "正在檢查更新 "), [this](JobContext& ctx) -> Status {
       auto r = check_releases(platform::http_download, platform::data_dir());
       ctx.post([this, r]() mutable {
         checking_updates_ = false;
-        update_error_ = !r ? r.error() : r->os ? "" : "No release on GitHub yet.";
+        update_error_ = !r ? r.error() : r->os ? "" : tr("No release on GitHub yet.", "GitHub 上尚無發行版本。");
         if (r) releases_ = *r;
         fetch_os();
       });
@@ -82,7 +83,7 @@ void App::update_app() {
   if (!releases_.studio || app_update_ == AppUpdate::Installing) return;
 #ifdef LB_SELF_UPDATE
   app_update_ = AppUpdate::Installing;
-  net_.submit("Updating Lightbulb Studio", [this, rel = *releases_.studio](JobContext& ctx) -> Status {
+  net_.submit(tr("Updating Lightbulb Studio", "正在更新 Lightbulb Studio"), [this, rel = *releases_.studio](JobContext& ctx) -> Status {
     fs::path file = platform::update_file();
     Status s = download_release(rel, file, platform::http_download);
     if (s) s = platform::install_update(file, rel.version);
@@ -111,7 +112,12 @@ void App::draw_update_bar() {
                     ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
   std::string v = releases_.studio ? releases_.studio->version : "";
   bool installing = app_update_ == AppUpdate::Installing, ready = app_update_ == AppUpdate::Ready;
-  std::string text = installing ? "Updating to " + v : ready ? "Version " + v + " is installed" : "Version " + v + " is available";
+  std::string text;
+  if (is_zh()) {
+    text = installing ? "正在更新至 " + v : ready ? "已安裝版本 " + v : "有新版本 " + v + " 可供下載";
+  } else {
+    text = installing ? "Updating to " + v : ready ? "Version " + v + " is installed" : "Version " + v + " is available";
+  }
   ImGui::AlignTextToFramePadding();
   if (installing) {
     Spinner(7);
@@ -119,12 +125,13 @@ void App::draw_update_bar() {
   }
   ImGui::TextUnformatted(text.c_str());
 #ifdef LB_SELF_UPDATE
-  const char* action = ready ? "Restart now" : "Update";
+  const char* action = ready ? tr("Restart now", "立即重新啟動") : tr("Update", "立即更新");
 #else
-  const char* action = "Open download page";
+  const char* action = tr("Open download page", "開啟下載頁面");
 #endif
+  const char* later = tr("Later", "稍後再說");
   if (!installing) {
-    float w = ButtonWidth(action) + ButtonWidth("Later") + ImGui::GetStyle().ItemSpacing.x;
+    float w = ButtonWidth(action) + ButtonWidth(later) + ImGui::GetStyle().ItemSpacing.x;
     if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + w <= RightEdge()) {
       ImGui::SameLine();
       RightAlign(w);
@@ -137,7 +144,7 @@ void App::draw_update_bar() {
       }
     }
     ImGui::SameLine();
-    if (SecondaryButton("Later")) update_hidden_ = true;
+    if (SecondaryButton(later)) update_hidden_ = true;
   }
   if (!update_error_.empty()) TextSmallWrappedDim("%s", update_error_.c_str());
   ImGui::EndChild();
@@ -146,20 +153,21 @@ void App::draw_update_bar() {
 }
 
 void App::draw_update_settings() {
-  SectionLabel("UPDATES");
+  SectionLabel(tr("UPDATES", "更新"));
   bool on = settings_.auto_update;
-  if (Check("Check GitHub for updates", &on)) {
+  if (Check(tr("Check GitHub for updates", "自動檢查 GitHub 更新"), &on)) {
     settings_.auto_update = on;
     if (on) updates_checked_ = false;
     save_settings();
   }
-  TextSmallWrappedDim("Downloads new Lightbulb OS versions by itself. App updates and SD cards wait for you.");
+  TextSmallWrappedDim("%s", tr("Downloads new Lightbulb OS versions by itself. App updates and SD cards wait for you.",
+                               "會自動下載新版 Lightbulb OS；程式更新與 SD 卡安裝則由您決定時機。"));
   TextSmallWrappedDim("Lightbulb Studio %s%s%s", LB_VERSION, os_version_.empty() ? "" : ", Lightbulb OS ", os_version_.c_str());
-  if (checking_updates_) TextSmallDim("Checking");
+  if (checking_updates_) TextSmallDim("%s", tr("Checking", "正在檢查..."));
   else if (!update_error_.empty()) TextSmallWrappedDim("%s", update_error_.c_str());
-  else if (app_update_ == AppUpdate::Available) TextSmallDim("A new version is available.");
-  else if (updates_checked_) TextSmallDim("Nothing newer found.");
-  if (SecondaryButton("Check now", {0, 0}, !checking_updates_, "Checking")) {
+  else if (app_update_ == AppUpdate::Available) TextSmallDim("%s", tr("A new version is available.", "有新版本可供更新。"));
+  else if (updates_checked_) TextSmallDim("%s", tr("Nothing newer found.", "已是最新版本。"));
+  if (SecondaryButton(tr("Check now", "立即檢查"), {0, 0}, !checking_updates_, tr("Checking", "正在檢查"))) {
     update_hidden_ = false;
     check_updates();
   }

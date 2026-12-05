@@ -1,6 +1,18 @@
 #include "ui/theme.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <string>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "lb_assets.h"
 
@@ -11,18 +23,89 @@ Fonts& fonts() {
   return f;
 }
 
-static ImFont* add(std::span<const unsigned char> data, float px) {
+static std::string find_cjk_font(bool bold) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+#ifdef _WIN32
+  char win_dir[MAX_PATH] = {};
+  UINT len = GetWindowsDirectoryA(win_dir, sizeof(win_dir));
+  fs::path fonts_dir = (len > 0 && len < sizeof(win_dir)) ? fs::path(win_dir) / "Fonts" : fs::path("C:\\Windows\\Fonts");
+  const char* bold_candidates[] = {"msjhbd.ttc", "msjhbd.ttf", "msjh.ttc", "msjh.ttf", "mingliu.ttc", "simhei.ttf"};
+  const char* regular_candidates[] = {"msjh.ttc", "msjh.ttf", "mingliu.ttc", "simhei.ttf"};
+  if (bold) {
+    for (const char* name : bold_candidates) {
+      fs::path p = fonts_dir / name;
+      if (fs::exists(p, ec)) return p.string();
+    }
+  } else {
+    for (const char* name : regular_candidates) {
+      fs::path p = fonts_dir / name;
+      if (fs::exists(p, ec)) return p.string();
+    }
+  }
+#elif defined(__APPLE__)
+  (void)bold;
+  const char* candidates[] = {
+      "/System/Library/Fonts/PingFang.ttc",
+      "/System/Library/Fonts/STHeiti Medium.ttc",
+      "/System/Library/Fonts/Hiragino Sans GB.ttc",
+  };
+  for (const char* p : candidates)
+    if (fs::exists(p, ec)) return p;
+#elif defined(__linux__) && !defined(__ANDROID__)
+  const char* bold_candidates[] = {
+      "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+      "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+      "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+      "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+      "/usr/share/fonts/truetype/noto/NotoSansTC-Bold.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSansTC-Regular.ttf",
+  };
+  const char* regular_candidates[] = {
+      "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+      "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+      "/usr/share/fonts/truetype/noto/NotoSansTC-Regular.ttf",
+      "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+  };
+  if (bold) {
+    for (const char* p : bold_candidates)
+      if (fs::exists(p, ec)) return p;
+  } else {
+    for (const char* p : regular_candidates)
+      if (fs::exists(p, ec)) return p;
+  }
+#else
+  (void)bold;
+#endif
+  return {};
+}
+
+static void merge_cjk_font(const std::string& path, float px) {
+  if (path.empty()) return;
+  ImFontConfig cfg;
+  cfg.MergeMode = true;
+  cfg.OversampleH = 2;
+  cfg.OversampleV = 1;
+  cfg.FontNo = 0;
+  ImGui::GetIO().Fonts->AddFontFromFileTTF(path.c_str(), px, &cfg);
+}
+
+static ImFont* add(std::span<const unsigned char> data, float px, const std::string& cjk_path) {
   ImFontConfig cfg;
   cfg.FontDataOwnedByAtlas = false;  // embedded, static storage
   cfg.OversampleH = 2;
-  return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(data.data()), int(data.size()), px, &cfg);
+  ImFont* font = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(data.data()), int(data.size()), px, &cfg);
+  if (font) merge_cjk_font(cjk_path, px);
+  return font;
 }
 
 void load_fonts() {
   auto& f = fonts();
-  f.body = add(lb::assets::font_ui(), size::Body);
-  f.bold = add(lb::assets::font_ui_bold(), size::Body);
-  f.mono = add(lb::assets::font_mono(), size::Small);
+  std::string cjk_reg = find_cjk_font(false);
+  std::string cjk_bold = find_cjk_font(true);
+  f.body = add(lb::assets::font_ui(), size::Body, cjk_reg);
+  f.bold = add(lb::assets::font_ui_bold(), size::Body, cjk_bold);
+  f.mono = add(lb::assets::font_mono(), size::Small, cjk_reg);
   ImGui::GetIO().FontDefault = f.body;
 }
 

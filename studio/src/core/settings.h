@@ -32,6 +32,11 @@ struct Settings {
   float accent_kelvin = 2400.f;                // accent color, as a light temperature
   bool auto_update = true;                     // ask GitHub for new versions
   float ui_scale = 0.f;                        // 0 => follow the display
+#ifdef _WIN32
+  std::string language = "zh-TW";              // UI language ("zh-TW" or "en")
+#else
+  std::string language = "en";                 // UI language ("zh-TW" or "en")
+#endif
 
   std::filesystem::path bulb_path() const;
   std::filesystem::path lantern_dir() const;
