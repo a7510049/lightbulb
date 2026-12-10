@@ -1,11 +1,9 @@
 # Lightbulb
 
-Lightbulb OS 1.8 與 Lightbulb Studio 2.5.0。
+Lightbulb 是 **Panasonic Lumix S5 II（DC-S5M2，韌體 3.7）** 的開源錄影擴充與研究專案。**Lightbulb OS 1.8** 可將 12 位元無損 RAW 影片直接錄到 SD 卡，並提供全感光元件錄影模式、較高位元率及降噪與銳化設定。**Lightbulb Studio 2.5.0** 可播放 RAW 影片、調色及匯出 CinemaDNG，並支援繁體中文介面。
 
 <a href="https://liberapay.com/lored/donate"><img alt="使用 Liberapay 贊助" src="https://liberapay.com/assets/widgets/donate.svg" height="24"></a>
 <a href="https://liberapay.com/lored/"><img alt="Liberapay 贊助者" src="https://img.shields.io/liberapay/patrons/lored.svg?logo=liberapay" height="24"></a>
-
-專為 **Panasonic Lumix S5 II**（DC-S5M2）、**僅限韌體 3.7** 開發的軟體與研究筆記。
 
 **安裝指南、使用說明與已知狀況：[loredcast.github.io/lightbulb](https://loredcast.github.io/lightbulb/)**（原始碼位於 [`site/`](site/)）。
 
