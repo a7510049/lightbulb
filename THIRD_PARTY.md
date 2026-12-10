@@ -7,6 +7,7 @@
 | [nlohmann/json](https://github.com/nlohmann/json) | `studio/third_party/nlohmann/` | MIT |
 | [Inter](https://github.com/rsms/inter) | `studio/assets/fonts/`, `site/fonts/` | OFL-1.1 |
 | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) | `studio/assets/fonts/`, `site/fonts/` | Apache-2.0 / OFL-1.1, see the file there |
+| [Noto Sans CJK TC](https://github.com/notofonts/noto-cjk) (subset, renamed Lightbulb TC) | `studio/assets/fonts/LightbulbTC-*` | OFL-1.1 |
 | [Source Serif 4](https://github.com/adobe-fonts/source-serif) (subset, renamed Lightbulb Serif) | `site/fonts/serif-*` | OFL-1.1 |
 
 Downloaded while building, not stored here:

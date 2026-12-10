@@ -69,7 +69,8 @@ lb_embed_files(lb_assets
     loader          ${CMAKE_CURRENT_SOURCE_DIR}/assets/loader/lantern_loader_payload.bin
     font_ui         ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-Medium.otf
     font_ui_bold    ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-SemiBold.otf
-    font_mono       ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf)
+    font_mono       ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf
+    font_cjk        ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/LightbulbTC-Regular.otf)
 
 # ---------------------------------------------------------------------------
 # Platform layer: the ONLY place with OS-specific code.

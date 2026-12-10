@@ -22,6 +22,7 @@ RAW 匯出支援 16、12 或 10 位元無損 LJ92。舊版 LOG 片段可保留 8
 
 設定變更皆會即時生效：
 - **介面語言**：可於「設定 → 外觀」即時切換 **繁體中文** 或 **English**（Windows 預設繁體中文並自動透過系統 Fonts 資料夾合併微軟正黑體 `msjh.ttc` / `msjhbd.ttc`）。
+- **中文字型**：三端共用相同的 Studio 介面譯文。Windows 和 Linux 優先使用系統中文字型。Android 與缺少可用中文字型的桌面系統會使用內建的 Lightbulb TC。
 - **強調色溫**：可從暖橘色（1800 K）經純白（6500 K）微調至冷藍色（10000 K）。
 - **開發者選項**：Python 路徑、USB 輔助工具與自訂 `BULB.TXT` 路徑皆集中於「開發者選項」。
 - **快捷鍵**：`Ctrl+Q` 結束程式、`Ctrl+1`～`Ctrl+5` 切換分頁、`Ctrl+,` 開啟設定、`Esc` 關閉對話框。
@@ -196,4 +197,12 @@ tests/           核心單元測試
 ```
 lightbulb-studio [--demo] [--tab sd|camera|patches|raw|diagnostics]
                  [--screenshot out.png --size 1180x860 --scale 1.0]   # 繪製單一畫面為 PNG 後結束
+```
+
+### 更新內建繁中字型
+
+新增繁中介面用字後，使用 Python 的 `fonttools` 套件重新產生內建字型。以下命令從 Studio 目錄執行，來源需為靜態 Noto Sans CJK TC 字型：
+
+```bash
+python3 tools/gen_cjk_font.py /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc --face 3
 ```

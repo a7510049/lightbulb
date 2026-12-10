@@ -23,7 +23,12 @@ Fonts& fonts() {
   return f;
 }
 
-static std::string find_cjk_font(bool bold) {
+struct CjkFont {
+  std::string path;
+  unsigned face = 0;
+};
+
+static CjkFont find_cjk_font(bool bold) {
   namespace fs = std::filesystem;
   std::error_code ec;
 #ifdef _WIN32
@@ -35,12 +40,12 @@ static std::string find_cjk_font(bool bold) {
   if (bold) {
     for (const char* name : bold_candidates) {
       fs::path p = fonts_dir / name;
-      if (fs::exists(p, ec)) return p.string();
+      if (fs::exists(p, ec)) return {p.string()};
     }
   } else {
     for (const char* name : regular_candidates) {
       fs::path p = fonts_dir / name;
-      if (fs::exists(p, ec)) return p.string();
+      if (fs::exists(p, ec)) return {p.string()};
     }
   }
 #elif defined(__APPLE__)
@@ -51,58 +56,60 @@ static std::string find_cjk_font(bool bold) {
       "/System/Library/Fonts/Hiragino Sans GB.ttc",
   };
   for (const char* p : candidates)
-    if (fs::exists(p, ec)) return p;
+    if (fs::exists(p, ec)) return {p};
 #elif defined(__linux__) && !defined(__ANDROID__)
-  const char* bold_candidates[] = {
-      "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-      "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-      "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-      "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-      "/usr/share/fonts/truetype/noto/NotoSansTC-Bold.ttf",
-      "/usr/share/fonts/truetype/noto/NotoSansTC-Regular.ttf",
+  // Noto's regional collections use face 3 for Traditional Chinese.
+  const CjkFont bold_candidates[] = {
+      {"/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 3},
+      {"/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 3},
+      {"/usr/share/fonts/truetype/noto/NotoSansTC-Bold.ttf"},
   };
-  const char* regular_candidates[] = {
-      "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-      "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-      "/usr/share/fonts/truetype/noto/NotoSansTC-Regular.ttf",
-      "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+  const CjkFont regular_candidates[] = {
+      {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3},
+      {"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 3},
+      {"/usr/share/fonts/truetype/noto/NotoSansTC-Regular.ttf"},
+      {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"},
   };
   if (bold) {
-    for (const char* p : bold_candidates)
-      if (fs::exists(p, ec)) return p;
-  } else {
-    for (const char* p : regular_candidates)
-      if (fs::exists(p, ec)) return p;
+    for (const auto& font : bold_candidates)
+      if (fs::is_regular_file(font.path, ec)) return font;
   }
+  for (const auto& font : regular_candidates)
+    if (fs::is_regular_file(font.path, ec)) return font;
 #else
   (void)bold;
 #endif
   return {};
 }
 
-static void merge_cjk_font(const std::string& path, float px) {
-  if (path.empty()) return;
+static void merge_cjk_font(const CjkFont& font, float px) {
   ImFontConfig cfg;
   cfg.MergeMode = true;
   cfg.OversampleH = 2;
   cfg.OversampleV = 1;
+  cfg.FontNo = font.face;
+  auto* atlas = ImGui::GetIO().Fonts;
+  if (!font.path.empty() && atlas->AddFontFromFileTTF(font.path.c_str(), px, &cfg)) return;
+
+  const auto fallback = lb::assets::font_cjk();
   cfg.FontNo = 0;
-  ImGui::GetIO().Fonts->AddFontFromFileTTF(path.c_str(), px, &cfg);
+  cfg.FontDataOwnedByAtlas = false;
+  atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(fallback.data()), int(fallback.size()), px, &cfg);
 }
 
-static ImFont* add(std::span<const unsigned char> data, float px, const std::string& cjk_path) {
+static ImFont* add(std::span<const unsigned char> data, float px, const CjkFont& cjk_font) {
   ImFontConfig cfg;
   cfg.FontDataOwnedByAtlas = false;  // embedded, static storage
   cfg.OversampleH = 2;
   ImFont* font = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(data.data()), int(data.size()), px, &cfg);
-  if (font) merge_cjk_font(cjk_path, px);
+  if (font) merge_cjk_font(cjk_font, px);
   return font;
 }
 
 void load_fonts() {
   auto& f = fonts();
-  std::string cjk_reg = find_cjk_font(false);
-  std::string cjk_bold = find_cjk_font(true);
+  const auto cjk_reg = find_cjk_font(false);
+  const auto cjk_bold = find_cjk_font(true);
   f.body = add(lb::assets::font_ui(), size::Body, cjk_reg);
   f.bold = add(lb::assets::font_ui_bold(), size::Body, cjk_bold);
   f.mono = add(lb::assets::font_mono(), size::Small, cjk_reg);
