@@ -19,6 +19,7 @@ extern void     lantern_dc_ivac_range(uintptr_t addr, size_t len);
 extern void     lantern_dc_cvac_range(uintptr_t addr, size_t len);
 extern void     lantern_flush_code_smp(uintptr_t addr, size_t len);
 extern uint32_t lantern_mmio_read32(uintptr_t addr);
+extern void     lantern_mmio_write32(uintptr_t addr, uint32_t val);
 #else
 #include <setjmp.h>
 typedef jmp_buf lantern_jmp_buf;
@@ -26,6 +27,7 @@ typedef jmp_buf lantern_jmp_buf;
 #define lantern_longjmp(env, v)  longjmp((env), (v))
 uint64_t lantern_cntvct(void);
 uint32_t lantern_mmio_read32(uintptr_t addr);
+void     lantern_mmio_write32(uintptr_t addr, uint32_t val);
 #endif
 
 /* ---------- Dual-allocator & libc hooks (runtime/lantern_libc.c) ---------- */
@@ -38,6 +40,13 @@ uint32_t lantern_kheap_used(void);
 void     lantern_doom_arena_reset(void);
 uint32_t lantern_doom_arena_peak(void);
 uint32_t lantern_log_length(void);
+const char *lantern_log_text(void);   /* the kernel log so far (lantern_log_length bytes) */
+uint64_t lantern_log_total(void);     /* bytes logged since boot; RAM keeps only the newest */
+/* Copies log text starting at byte `from` (counted since boot). *skipped = bytes
+ * that already left RAM. Returns the bytes copied (0 = nothing new). */
+size_t   lantern_log_copy_since(uint64_t from, char *dst, size_t cap, uint64_t *skipped);
+void     kern_log_open_sd(void);          /* start \DATA\LBLOGn.TXT for this session */
+void     kern_log_flush_sd(bool force);   /* append new log text (rate-limited unless force) */
 void     lantern_set_exit_jmp(lantern_jmp_buf *env);
 int      lantern_last_exit_code(void);
 void     lantern_log_printf(const char *fmt, ...);
@@ -56,13 +65,28 @@ void     kern_disp_commit(void);
 void     kern_disp_release(void);
 void     kern_disp_clear(uint8_t color);
 void     kern_disp_clear_port2_transparent(void);
+void     kern_disp_invalidate(void);
+void     kern_disp_own_prime(void);
+/* Display commit probe and the own-GR0 experiment (kernel/kern_disp_own.c) */
+bool     kern_disp_own_map(uint64_t addr, uint64_t *out);
+bool     kern_disp_own_requested(void);
+bool     kern_disp_own_effective(void);
+void     kern_disp_own_refresh(void);
+uint8_t *kern_disp_own_buffer(void);
+int      kern_disp_own_probe(lantern_disp_probe_t *out);
+int      kern_disp_own_set(bool on);
+void     kern_disp_own_shutdown(void);
+void     kern_disp_own_log(void);
 void     kern_disp_fill_rect(int x, int y, int w, int h, uint8_t color);
 void     kern_disp_draw_rect(int x, int y, int w, int h, uint8_t color);
 void     kern_disp_draw_text(int x, int y, const char *s, uint8_t fg, uint8_t bg, int scale);
 void     kern_disp_draw_text_ex(int x, int y, const char *s, uint8_t fg, uint8_t bg, int sx, int sy);
 void     kern_disp_anti_clear_tick(void);
+void     kern_disp_anti_clear_rec_hud(void);
+void     kern_disp_anti_clear_rec_idle(void);
 bool     kern_disp_is_full_mode(void);
 void     kern_disp_set_game_owner(bool active);
+void     kern_disp_set_force_full(bool full);
 bool     kern_disp_is_game_owner(void);
 const uint8_t *kern_disp_get_backbuf(void);
 uint32_t kern_disp_last_commit_us(void);
@@ -88,10 +112,22 @@ void     kern_input_set_suppress(bool suppress);
 bool     kern_input_get_suppress(void);
 void     kern_input_install_btn_boot_hook(void);
 bool     kern_input_btn_boot_hook_armed(void);
+/* Raw k19 button banks (0 = keys, 1 = dials/switches, 2 = joystick/AF-ON) and the REC button. */
+void     kern_input_raw_banks(uint32_t out[3]);
+int      kern_input_set_rec_button(uint8_t bank, uint32_t mask);
+void     kern_input_get_rec_button(uint8_t *bank, uint32_t *mask);
+void     kern_input_learn_rec_start(void);
+int      kern_input_learn_rec_state(uint8_t *bank, uint32_t *mask); /* 0 off, 1 waiting, 2 found */
+void     kern_input_learn_rec_stop(void);
+uint32_t kern_input_census(lantern_input_census_t *out, uint32_t cap);
+#ifdef LANTERN_HOST_TEST
+void     kern_input_host_banks(uint32_t b0, uint32_t b1, uint32_t b2);
+#endif
 
 /* ---------- OSAL Broker (kernel/kern_broker.c) ---------- */
 void     kern_broker_init(bool bg_mode, bool audio_allowed);
 void     kern_broker_osal_poll_once(void);
+void     kern_broker_osal_enforce_gr1_fast(void);
 void     kern_broker_set_audio_allowed(bool allowed);
 void     kern_broker_set_speaker_vol(uint8_t vol);
 int      kern_broker_disp_hide_gr1(void);
@@ -106,6 +142,12 @@ int      kern_broker_file_write(const char *path, const void *src, size_t bytes,
 int      kern_broker_file_open(const char *path, uint32_t mode,
                                char *actual_path_out, size_t actual_path_cap);
 int      kern_broker_file_write_fd(int fd, const void *src, size_t bytes, size_t *out_written);
+int      kern_broker_file_write_fd_chunk(int fd, const void *src, size_t bytes,
+                                         uint32_t dfs_chunk_bytes, size_t *out_written);
+int      kern_broker_file_write_fd_async_start(int fd, const void *src, size_t bytes,
+                                               uint32_t dfs_chunk_bytes);
+bool     kern_broker_file_write_fd_async_busy(void);
+int      kern_broker_file_write_fd_async_wait(size_t *out_written);
 int      kern_broker_file_seek(int fd, uint64_t offset);
 int      kern_broker_file_sync(int fd);
 int      kern_broker_file_close(int fd);
@@ -113,10 +155,16 @@ int      kern_broker_file_append(const char *path, const void *src, size_t bytes
 int      kern_broker_file_has_size(const char *path, uint64_t min_bytes, bool *exists_ok);
 void     kern_broker_file_close_all(void);
 int      kern_broker_crus_read(uint32_t reg, uint32_t *val_out);
+typedef void (*lantern_audrec_cb_t)(const int16_t *pcm_s16, uint32_t frames, uint32_t sample_rate);
+
 int      kern_broker_audio_start(lantern_audio_mix_cb_t cb);
 void     kern_broker_audio_stop(void);
 bool     kern_broker_audio_is_active(void);
 uint32_t kern_broker_audio_cb_hits(void);
+int      kern_broker_audrec_start(lantern_audrec_cb_t cb);
+void     kern_broker_audrec_stop(void);
+bool     kern_broker_audrec_is_active(void);
+uint32_t kern_broker_audrec_cb_hits(void);
 void     kern_broker_set_inject_export_fail(bool enable);
 bool     kern_broker_get_inject_export_fail(void);
 
@@ -130,6 +178,29 @@ int      kern_inst_capture_regsnap(const char *label, uint32_t *out_job_id, uint
 int      kern_inst_capture_regdiff(uint32_t base_id, uint32_t follow_id, lantern_regdiff_t *out_diff);
 void     kern_inst_timing_sample(lantern_timing_sample_t *out);
 int      kern_inst_frame_probe(lantern_frame_probe_t *out);
+int      kern_inst_raw_probe_export(lantern_raw_probe_summary_t *out);
+int      kern_inst_sd_bench(uint32_t total_mib, lantern_sd_bench_result_t *out);
+int      kern_inst_linux_dump(lantern_linux_dump_result_t *out, lantern_progress_cb_t cb, void *ctx);
+typedef struct { const char *name; uint64_t va; uint32_t len; } lantern_memsnap_region_t;
+int      kern_inst_memsnap(uint32_t iso_label, lantern_memsnap_result_t *out, lantern_progress_cb_t cb, void *ctx);
+uint32_t kern_inst_camera_iso(void);   /* the camera's ISO from RTOS state, 0 = not readable */
+#ifdef LANTERN_HOST_TEST
+/* regions NULL: the camera's table again. hole_page_va: one page that reads as unmapped. */
+void     kern_inst_memsnap_set_test(const lantern_memsnap_region_t *regions, size_t count,
+                                    const uint8_t *img, uint64_t img_va, size_t img_len, uint64_t hole_page_va);
+void     kern_inst_linux_dump_set_test_image(const uint8_t *base, size_t len);
+#endif
+int      kern_inst_sd_bench_prog(uint32_t total_mib, lantern_sd_bench_result_t *out,
+                                 lantern_sd_bench_cb_t cb, void *cb_ctx);
+int      kern_inst_raw_tap_1frame(lantern_raw_tap_result_t *out);
+void     kern_raw_rec_init(void *frame_pool, size_t frame_pool_bytes,
+                           void *export_mem, size_t export_bytes);
+int      kern_raw_fmt_probe(lantern_raw_fmt_result_t *out);
+int      kern_raw_record(const lantern_raw_rec_cfg_t *cfg, lantern_raw_rec_result_t *out,
+                         lantern_raw_rec_cb_t cb, void *cb_ctx);
+int      kern_raw_audio_in_probe(char *detail_out, size_t detail_cap);
+void     kern_raw_keepalive_tick(void);
+bool     kern_os_is_visible(void);
 const uint8_t *kern_inst_frame_pool_ptr(size_t *out_bytes);
 size_t   kern_inst_format_regs_csv(char *buf, size_t cap, uint32_t snap_a, uint32_t snap_b);
 /* A3/A4: Async job generation & late-completion isolation */
@@ -221,6 +292,7 @@ int      kern_settings_load_sd(void);
 bool     kern_os_is_visible(void);
 void     kern_os_set_visible(bool visible);
 const char *kern_toggle_hotkey_label(uint8_t mode);
+const char *kern_toggle_hotkey_short_label(uint8_t mode);
 const char *kern_tdnr_preset_label(uint8_t preset);
 uint32_t kern_module_count(void);
 const lantern_module_t *kern_module_get(uint32_t idx);

@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.s5iiunlock.lightbulb" android:versionCode="8" android:versionName="2.3.4">
+    package="org.s5iiunlock.lightbulb" android:versionCode="11" android:versionName="2.5.0">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
     <!-- BULB.TXT goes in the top folder of the SD card; Android allows that only with this. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
     <!-- Update check and download from GitHub; Android asks before installing. -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
@@ -12,7 +14,7 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false"/>
     <application android:label="Lightbulb Studio" android:icon="@mipmap/ic_launcher" android:theme="@style/AppTheme"
         android:allowBackup="false" android:extractNativeLibs="true" android:enableOnBackInvokedCallback="false">
-        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleInstance"
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
             android:alwaysRetainTaskState="true" android:windowSoftInputMode="adjustResize"
             android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|density|keyboard|keyboardHidden|navigation">
             <intent-filter>

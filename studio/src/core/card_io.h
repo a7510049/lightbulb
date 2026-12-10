@@ -29,6 +29,9 @@ class CardBackend {
   virtual std::vector<Entry> list(const std::string& dir) = 0;
   virtual bool space(const std::string& root, uint64_t* free_bytes, uint64_t* total) = 0;
   virtual std::string label(const std::string& root) = 0;
+  // A POSIX file descriptor open for reading (the caller closes it), or -1. Lets large
+  // files (RAW clips) be read in place with pread instead of whole into memory.
+  virtual int open_read_fd(const std::string& path) { (void)path; return -1; }
 };
 
 void set_card_backend(CardBackend* b);

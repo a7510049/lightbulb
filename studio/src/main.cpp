@@ -28,6 +28,7 @@
 #endif
 #include "ui/app.h"
 #include "ui/screenshot.h"
+#include "ui/widgets.h"
 #include "ui/theme.h"
 
 namespace {
@@ -52,9 +53,18 @@ Args parse(int argc, char** argv) {
     else if (s == "--demo-deploy") a.app.demo_deploy = true;
     else if (s == "--settings") a.app.open_settings = true;
     else if (s == "--activity") a.app.show_activity = true;
+    else if (s == "--raw-fullscreen") a.app.raw_fullscreen = true;
+    else if (s == "--raw-zoom") a.app.raw_zoom = static_cast<float>(std::atof(next().c_str()));
+    else if (s == "--raw-panel") a.app.raw_panel = std::atoi(next().c_str());
+    else if (s == "--touch") lb::ui::ForceTouchUi(true);
     else if (s == "--tab") {
       std::string t = next();
-      a.app.initial_tab = t == "start" || t == "camera" ? lb::ui::TabStart : t == "diagnostics" ? lb::ui::TabDiag : t == "patches" ? lb::ui::TabPatches : lb::ui::TabSd;
+      a.app.initial_tab = t == "start" || t == "camera" ? lb::ui::TabStart
+                        : t == "patches"                ? lb::ui::TabPatches
+                        : t == "raw"                    ? lb::ui::TabRaw
+                        : t == "diagnostics"            ? lb::ui::TabDiag
+                        : t == "testing" || t == "stability" || t == "dev" ? lb::ui::TabDev
+                                                        : lb::ui::TabSd;
     } else if (s == "--screenshot") a.screenshot = next();
     else if (s == "--size") std::sscanf(next().c_str(), "%dx%d", &a.width, &a.height);
     else if (s == "--scale") a.scale = std::stof(next());
@@ -63,7 +73,7 @@ Args parse(int argc, char** argv) {
       std::printf("Lightbulb Studio %s\n", LB_VERSION);
       std::exit(0);
     } else if (s == "--help" || s == "-h") {
-      std::printf("lightbulb-studio [--demo] [--tab sd|camera|patches|diagnostics] [--screenshot out.png --size WxH --scale F]\n");
+      std::printf("lightbulb-studio [--demo] [--tab sd|camera|patches|raw|diagnostics] [--screenshot out.png --size WxH --scale F]\n");
       std::exit(0);
     }
   }
@@ -90,21 +100,26 @@ bool layout_unsettled() {
   return false;
 }
 
-// Finger scrolling: a drag that starts on content moves it, then glides to a stop.
-// Sliders and text boxes keep the drag. While scrolling, nothing under the finger
-// reacts: the touch is taken away from ImGui.
+// Finger scrolling: a drag that starts on content moves it (vertically or horizontally),
+// then glides to a stop. Sliders and text boxes keep the drag. While scrolling, nothing under
+// the finger reacts: the touch is taken away from ImGui.
 struct TouchScroll {
-  bool pressed = false, dragging = false, fresh = false, clear_hover = false;
+  bool pressed = false, dragging = false, horiz = false, fresh = false, clear_hover = false;
   ImVec2 start{}, pos{};
-  float last_y = 0, velocity = 0;  // velocity in px/s
+  float last_v = 0, velocity = 0;  // velocity in px/s along the active axis
   ImGuiID window = 0, active_before = 0;
-  struct Sample { Uint64 t; float y; };
+  struct Sample { Uint64 t; float x, y; };
   std::vector<Sample> samples;
   Uint64 glide_t = 0;
 
+  // The nearest window a finger may scroll (horizontally or vertically): windows that refuse
+  // the mouse wheel (cards, the root with its pinned header and footer) refuse a finger too.
   static ImGuiWindow* scrollable(ImGuiWindow* w) {
-    while (w && w->ScrollMax.y <= 0 && (w->Flags & ImGuiWindowFlags_ChildWindow)) w = w->ParentWindow;
-    return w && w->ScrollMax.y > 0 ? w : nullptr;
+    auto can = [](ImGuiWindow* x) {
+      return (x->ScrollMax.y > 0 || x->ScrollMax.x > 0) && !(x->Flags & ImGuiWindowFlags_NoScrollWithMouse);
+    };
+    while (w && !can(w) && (w->Flags & ImGuiWindowFlags_ChildWindow)) w = w->ParentWindow;
+    return w && can(w) ? w : nullptr;
   }
   bool moving() const { return pressed || velocity != 0; }
 
@@ -113,18 +128,19 @@ struct TouchScroll {
     if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.which == SDL_TOUCH_MOUSEID) {
       pressed = fresh = true;
       dragging = false;
+      horiz = false;
       clear_hover = false;
       velocity = 0;
       start = pos = {e.button.x, e.button.y};
       // SDL sends no motion for a tap on the same spot as the last one, but hover() cleared the position.
       ImGui::GetIO().AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
       ImGui::GetIO().AddMousePosEvent(pos.x, pos.y);
-      last_y = pos.y;
+      last_v = pos.y;
       window = 0;
-      samples.assign(1, {SDL_GetTicksNS(), pos.y});
+      samples.assign(1, {SDL_GetTicksNS(), pos.x, pos.y});
     } else if (e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which == SDL_TOUCH_MOUSEID && pressed) {
       pos = {e.motion.x, e.motion.y};
-      samples.push_back({SDL_GetTicksNS(), pos.y});
+      samples.push_back({SDL_GetTicksNS(), pos.x, pos.y});
       return dragging;
     } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.which == SDL_TOUCH_MOUSEID) {
       pressed = false;
@@ -134,7 +150,8 @@ struct TouchScroll {
         size_t i = 0;
         while (i + 1 < samples.size() && now - samples[i].t > 100'000'000) ++i;
         double dt = (now - samples[i].t) / 1e9;
-        velocity = dt > 0.005 ? float(-(samples.back().y - samples[i].y) / dt) : 0;
+        float dv = horiz ? (samples.back().x - samples[i].x) : (samples.back().y - samples[i].y);
+        velocity = dt > 0.005 ? float(-dv / dt) : 0;
         if (std::fabs(velocity) < 80) velocity = 0;
         glide_t = now;
       }
@@ -155,6 +172,12 @@ struct TouchScroll {
     ImGuiWindow* w = window ? ImGui::FindWindowByID(window) : nullptr;
     if (!w) { velocity = 0; return hover(); }
     auto scroll_by = [&](float d) {
+      if (horiz) {
+        float to = std::clamp(w->Scroll.x + d, 0.f, w->ScrollMax.x);
+        bool stuck = to == w->Scroll.x;
+        ImGui::SetScrollX(w, to);
+        return !stuck;
+      }
       float to = std::clamp(w->Scroll.y + d, 0.f, w->ScrollMax.y);
       bool stuck = to == w->Scroll.y;
       ImGui::SetScrollY(w, to);
@@ -163,17 +186,28 @@ struct TouchScroll {
     if (pressed) {
       float dx = pos.x - start.x, dy = pos.y - start.y, slop = 8 * g.Style.FontScaleDpi;
       bool owned = g.ActiveId && ((g.InputTextState.ID == g.ActiveId && active_before == g.ActiveId) ||
-                                  g.ActiveId == ImGui::GetWindowScrollbarID(w, ImGuiAxis_Y));
-      if (!dragging && !owned && !fresh && std::fabs(dy) > slop && std::fabs(dy) > std::fabs(dx)) {
-        dragging = true;
-        last_y = start.y + (dy > 0 ? slop : -slop);  // start moving smoothly, no jump
-        ImGui::ClearActiveID();  // this was a scroll, not a tap
-        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+                                  g.ActiveId == ImGui::GetWindowScrollbarID(w, ImGuiAxis_Y) ||
+                                  g.ActiveId == ImGui::GetWindowScrollbarID(w, ImGuiAxis_X));
+      if (!dragging && !owned && !fresh) {
+        if (w->ScrollMax.x > 0 && std::fabs(dx) > slop && std::fabs(dx) > std::fabs(dy)) {
+          dragging = true;
+          horiz = true;
+          last_v = start.x + (dx > 0 ? slop : -slop);
+          ImGui::ClearActiveID();
+          io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        } else if (w->ScrollMax.y > 0 && std::fabs(dy) > slop && std::fabs(dy) > std::fabs(dx)) {
+          dragging = true;
+          horiz = false;
+          last_v = start.y + (dy > 0 ? slop : -slop);
+          ImGui::ClearActiveID();
+          io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        }
       }
       if (dragging) {
         g.HoveredWindow = nullptr;
-        scroll_by(last_y - pos.y);
-        last_y = pos.y;
+        float cur = horiz ? pos.x : pos.y;
+        scroll_by(last_v - cur);
+        last_v = cur;
       }
     } else if (velocity != 0) {
       Uint64 now = SDL_GetTicksNS();
@@ -238,6 +272,9 @@ int main(int argc, char** argv) {
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
     return 1;
+  }
+  if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+    std::fprintf(stderr, "SDL audio unavailable (continuing silent): %s\n", SDL_GetError());
   }
 
 #if defined(IMGUI_IMPL_OPENGL_ES3)
@@ -390,7 +427,15 @@ int main(int argc, char** argv) {
 
     SDL_EventFilter watch = [](void* ud, SDL_Event* ev) -> bool {
       auto* f = static_cast<Frame*>(ud);
-      if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1) {  // live resize
+      bool live = ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1;  // live resize timer
+#if defined(_WIN32)
+      // Windows shows each new window size at once and stretches the last frame to fill it until
+      // the next one arrives (SDL's live-resize timer only fires every ~10 ms, often later). A
+      // frame drawn right here, while Windows is still handling the size change, has the new
+      // size, so nothing is ever shown stretched.
+      live = live || ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+#endif
+      if (live) {
         if (f->in_frame) return true;
         f->render();
         f->in_frame = true;
@@ -408,8 +453,34 @@ int main(int argc, char** argv) {
 #else
     constexpr int kActiveWait = 16;
 #endif
+    // Two fingers: pinch to zoom (the fullscreen player reads it).
+    struct Pinch {
+      struct F { SDL_FingerID id; float x, y; };
+      std::vector<F> fingers;
+      float last_d = 0;
+      void event(const SDL_Event& e) {
+        if (e.type != SDL_EVENT_FINGER_DOWN && e.type != SDL_EVENT_FINGER_UP && e.type != SDL_EVENT_FINGER_MOTION &&
+            e.type != SDL_EVENT_FINGER_CANCELED)
+          return;
+        ImVec2 ds = ImGui::GetIO().DisplaySize;
+        float x = e.tfinger.x * ds.x, y = e.tfinger.y * ds.y;
+        auto it = std::find_if(fingers.begin(), fingers.end(), [&](const F& f) { return f.id == e.tfinger.fingerID; });
+        if (e.type == SDL_EVENT_FINGER_DOWN) {
+          if (it == fingers.end()) fingers.push_back({e.tfinger.fingerID, x, y});
+        } else if (e.type == SDL_EVENT_FINGER_MOTION) {
+          if (it != fingers.end()) { it->x = x; it->y = y; }
+        } else if (it != fingers.end()) {
+          fingers.erase(it);
+        }
+        if (fingers.size() != 2) { last_d = 0; return; }
+        float d = std::hypot(fingers[0].x - fingers[1].x, fingers[0].y - fingers[1].y);
+        if (last_d > 1 && d > 1) lb::ui::FeedPinch(d / last_d, {(fingers[0].x + fingers[1].x) * 0.5f, (fingers[0].y + fingers[1].y) * 0.5f});
+        last_d = d;
+      }
+    } pinch;
+
     bool done = false;
-    int frame = 0;
+    int frame = 0, idle_run = 0;
     int follow_up = 3;  // frames still to draw right away
     Uint64 start = SDL_GetTicks();
     while (!done) {
@@ -423,6 +494,7 @@ int main(int argc, char** argv) {
       // ImGui reacts over several frames (hover, press, popup), so never sleep right after input.
       follow_up = got ? 3 : std::max(0, follow_up - 1);
       while (got) {
+        pinch.event(ev);
         if (!fr.touch.event(ev)) ImGui_ImplSDL3_ProcessEvent(&ev);
         bool close = ev.type == SDL_EVENT_QUIT ||
                      (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && ev.window.windowID == SDL_GetWindowID(window)) ||
@@ -438,7 +510,9 @@ int main(int argc, char** argv) {
       fr.render();
       ++frame;
       if (ImGui::GetCurrentContext()->InputEventsQueue.Size > 0) follow_up = std::max(follow_up, 2);  // a fast click spans frames
-      if (!args.screenshot.empty() && frame >= args.frames && (app.idle() || SDL_GetTicks() - start > 8000)) {
+      // A job's result is applied on the frame after it ends: wait until a few frames in a row were idle.
+      idle_run = app.idle() ? idle_run + 1 : 0;
+      if (!args.screenshot.empty() && frame >= args.frames && (idle_run >= 3 || SDL_GetTicks() - start > 8000)) {
         int fw = 0, fh = 0;
         SDL_GetWindowSizeInPixels(window, &fw, &fh);
         if (!lb::ui::save_framebuffer_png(args.screenshot, fw, fh)) {

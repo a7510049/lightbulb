@@ -44,7 +44,6 @@ class HelperLink final : public Link {
 
   LiveConfig cfg_;
   std::unique_ptr<platform::LineProcess> proc_;
-  uint64_t next_id_ = 1;
   std::string backend_ = "USB helper";
 };
 

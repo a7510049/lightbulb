@@ -54,6 +54,14 @@ lantern_mmio_read32:
     dsb  ld
     ret
 
+/* void lantern_mmio_write32(uintptr_t addr, uint32_t val)
+ * Strictly single 32-bit str + dsb st on Device-nGnRnE MMIO. */
+.global lantern_mmio_write32
+lantern_mmio_write32:
+    str  w1, [x0]
+    dsb  st
+    ret
+
 /* void lantern_dc_ivac_range(uintptr_t addr, size_t len) */
 .global lantern_dc_ivac_range
 lantern_dc_ivac_range:

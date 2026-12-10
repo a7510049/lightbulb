@@ -17,7 +17,7 @@ import mode_lab as ml
 class TestModeLab(unittest.TestCase):
     def test_all_modes_bitrates_and_unified_all_pack_pass_guardrails(self):
         modes = ml.build_modes()
-        self.assertEqual(len(modes), 14 + len(ml.ALLI_MODES) + len(ml.PRORES_MODES) + 1)  # + `all` pack
+        self.assertEqual(len(modes), 19 + len(ml.ALLI_MODES) + len(ml.PRORES_MODES) + 1)  # + `all` pack (B25: +4 XPan variants; +3K CinemaScope 3 pipes)
         self.assertIn("all", modes)
         self.assertNotIn("6k_pano_48p", modes)
         self.assertEqual(len(modes["all"]["append_qids"]), 6)

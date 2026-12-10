@@ -1,5 +1,7 @@
 # Lightbulb
 
+Lightbulb OS 1.8 與 Lightbulb Studio 2.5.0。
+
 <a href="https://liberapay.com/lored/donate"><img alt="使用 Liberapay 贊助" src="https://liberapay.com/assets/widgets/donate.svg" height="24"></a>
 <a href="https://liberapay.com/lored/"><img alt="Liberapay 贊助者" src="https://img.shields.io/liberapay/patrons/lored.svg?logo=liberapay" height="24"></a>
 
@@ -32,9 +34,9 @@
 | 選單、按鍵、音效、SD 記憶卡存取與 Doom | 可用 |
 | 400+ Mbps All-Intra 錄影 | 已實測 C4K 29.97p |
 | 關閉機內降噪與銳化 | 大致可用，但需以高流量錄影才能明顯看出差異 |
-| 全感光元件錄影：3K Open Gate 60p、2K Open Gate 120p 等 | 可用（[清單](#額外錄影模式)）。即時預覽可能仍會拉伸，但錄製成品比例正常 |
+| 全感光元件錄影：3K Open Gate 60p、2K Open Gate 120p 等 | 可用（[清單](#額外錄影模式)）。已校正即時預覽與錄製檔案的長寬比 |
 | 更多 All-Intra 解析度、更高位元率、解除 5.9K/6K 錄影時間限制 | 尚未完整測試（[清單](#所有修補項目)） |
-| 相機內錄 RAW 影片 | 開發中 |
+| 相機內錄 RAW 影片 | 已可將 12 位元無損 RAW 錄至 SD 卡。3K CinemaScope 23.98p 已實測。詳見 [RAW 影片](#raw-影片)。 |
 | 拔出電池後依然保留安裝狀態 | 規劃中 |
 
 更多細節請參閱[研究筆記](research/README.md)。
@@ -48,17 +50,39 @@ Lightbulb OS（相機端）：
 - 即時檢視感光元件模式與影像處理狀態
 - 暫存器、時序與記憶體檢測工具
 - 揚聲器音效、完整按鍵支援與 Doom
+- 內錄 S5RAW 2，支援音訊、時間碼、直方圖、構圖線與 SD 卡速度測試
 
 Lightbulb Studio（Linux、Windows、Android）：
 - 將 Lightbulb 安裝至 SD 記憶卡並逐位元組驗證
 - 透過 USB 啟動 Lightbulb，並即時切換各項修補
 - 透過 USB 直接套用額外錄影模式，或儲存至記憶卡
 - 一鍵關閉所有機內降噪與銳化
+- 播放 RAW 片段與音訊、調整曝光與白平衡，並批次匯出供 DaVinci Resolve 使用的 CinemaDNG
 - 自動從 GitHub 下載新版 Lightbulb OS 並檢查程式更新
 - 將所有修補還原為原廠值，且每次寫入皆會讀回驗證
 - 顯示各步驟進度與完整活動日誌
 - 支援免接相機的「展示模式」
 - 支援繁體中文與英文介面即時切換（Windows 預設繁體中文並自動載入微軟正黑體）
+
+## RAW 影片
+
+![相機 RAW 即時預覽](s5ii_os/docs/screenshots/raw_live.jpg)
+
+在相機的 RAW 錄影頁面，片段會以 S5RAW 2 格式儲存為 `DATA/RAWnnn.BIN`，並附上 `.TXT` 報告與 `.LOG` 日誌。Studio 可播放含音訊的片段，並匯出無損 LJ92 或未壓縮 CinemaDNG。早期 S5RV 格式的片段也可播放和匯出。詳見 [S5RAW 2 格式規格](s5ii_os/docs/raw/S5RAW2_SPECS.md)。
+
+| 編解碼 | 行為 |
+|---|---|
+| 12 位元無損 AUTO（預設） | 優先無損寫入。SD 卡跟不上時改用 HQ，並在報告中記錄數量。 |
+| 12 位元無損 | 每格保留完整資料。SD 卡跟不上時會掉格。 |
+| AUTO HQ、AUTO STD | 依寫入速度調整壓縮程度。 |
+| HQ、STD、CMP、V30 | 固定壓縮等級。 |
+
+- **3K 2.39:1（2984×1248）**於相機 24p 設定下可穩定錄製 23.98p。30p 可能掉格。
+- **完整 3:2 Open Gate（2984×1992）**約 15～22 fps，視 SD 卡寫入速度而定。
+- 每張卡可先執行 SD 卡速度測試，確認能持續寫入的編解碼等級。
+- 紅色 REC 鍵用於開始或停止錄影。若按鍵無法辨識，可在「設定 → 錄影按鍵」學習。
+
+![Studio RAW 分頁](studio/docs/screenshots/raw.png)
 
 ## 所有修補項目
 
@@ -119,10 +143,14 @@ Lightbulb Studio（Linux、Windows、Android）：
 | 6K XPan | 3840×1600 與 4096×1728，48p | 未實測 |
 | 6K XPan | 5952×2304，24p | 未實測 |
 | 3K Open Gate | 2880×1920，24p | 未實測 |
-| 3K CinemaScope | 2880×1152，100/120p | 未實測（曾失敗一次，後續已修正） |
+| 3K CinemaScope | 2880×1152，100/120p | 119.88p 已實測，約 150 Mbps。 |
+| 3K CinemaScope（三條編碼管線） | 2880×1152，100/120p | 119.88p 已實測，約 150 Mbps。 |
 | 3K UltraScope | 2880×960，100/120p | 未實測 |
 | 2K Open Gate | 1920×1280，50/60p | 未實測 |
+| 2K Open Gate | 1920×1280，50/60p | 未實測 |
 | XPan 感光元件基準 | 4K，48p | 未實測（對照比較用） |
+
+在電腦上播放 100/120p 影片時，請啟用硬體解碼。僅使用軟體解碼時，播放器可能跟不上並出現殘影。
 
 ### All-Intra（尚未完整測試）
 10-bit H.264 4:2:2，每一影格皆獨立完整壓縮儲存。

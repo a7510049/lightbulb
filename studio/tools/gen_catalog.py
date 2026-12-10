@@ -60,7 +60,7 @@ def main():
     cat = m.build_patch_catalog()
     if len(sys.argv) == 3:
         enrich_stock_from_dump(cat, sys.argv[2])
-    out = {"os_version": "Lightbulb OS v1.6.2", "fw_target": "MC8223 FW 3.7", "patches": cat}
+    out = {"os_version": "Lightbulb OS v1.8", "fw_target": "MC8223 FW 3.7", "patches": cat}
     (ROOT / "assets/catalog/patches.json").write_text(json.dumps(out, indent=1))
 
     cases = []

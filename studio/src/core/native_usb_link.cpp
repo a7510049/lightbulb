@@ -113,15 +113,12 @@ Result<ToolOutput> NativeUsbLink::boot(bool dry_run, bool warm) {
 
 Result<ToolOutput> NativeUsbLink::boot(bool dry_run, bool warm, const StepProgress& progress) {
   if (!dry_run) new_epoch();  // the loader goes into the same cave as the commit program
-  if (!lantern::check_tools(cfg_)) {  // no Lightbulb folder (always so on a phone)
-    if (dry_run) return native::boot_plan();
-    auto p = proto();
-    if (!p) return err(p.error());
-    return native::boot(**p, warm, progress);
-  }
-  if (progress) progress(dry_run ? "Running boot check..." : "Running rig.py boot...", -1.f);
-  release();  // rig.py opens its own USB session
-  return lantern::boot(cfg_, dry_run, warm);
+  // Always use built-in native USB boot when NativeUsbLink is active: faster, zero USB
+  // release/reopen churn, and real byte-by-byte progress (HelperLink still uses rig.py).
+  if (dry_run) return native::boot_plan();
+  auto p = proto();
+  if (!p) return err(p.error());
+  return native::boot(**p, warm, progress);
 }
 
 Result<ToolOutput> NativeUsbLink::rig(RigAction a) {

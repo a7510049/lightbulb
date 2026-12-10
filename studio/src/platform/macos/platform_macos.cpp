@@ -62,5 +62,7 @@ void reveal_in_file_manager(const fs::path& p) {
 }
 
 std::string default_python() { return "python3"; }
+void try_mount_unmounted_cards(const std::string&, bool) {}
+int stale_card_driver(const std::string&, double) { return 0; }
 
 }  // namespace lb::platform

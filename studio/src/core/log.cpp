@@ -1,3 +1,6 @@
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include "core/log.h"
 
 #include <cstdio>
@@ -50,6 +53,10 @@ void ActivityLog::write_line_locked(const LogEntry& e) {
 }
 
 void ActivityLog::add(Level level, std::string text) {
+#ifdef __ANDROID__
+  __android_log_write(level == Level::Error ? ANDROID_LOG_ERROR : level == Level::Warn ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
+                      "Lightbulb", text.c_str());
+#endif
   std::lock_guard lk(mu_);
   entries_.push_back({std::chrono::system_clock::now(), level, std::move(text)});
   write_line_locked(entries_.back());

@@ -57,7 +57,7 @@ std::string Preconditions::explain() const {
   if (ok) return "Lumix S5 II on firmware 3.7, stock noise tables: ready.";
   std::string s;
   if (model != MODEL_EXPECTED) s += "This is not a Lumix S5 II (model " + hex(model, 4) + "). ";
-  if (fw16 != FW_LOW16_EXPECTED) s += "Firmware is not 3.7 (" + hex(fw16, 4) + "). Lightbulb OS v1.6.2 only supports FW 3.7. ";
+  if (fw16 != FW_LOW16_EXPECTED) s += "Firmware is not 3.7 (" + hex(fw16, 4) + "). Lightbulb OS v1.8 only supports FW 3.7. ";
   if (nr10 != TDNR_NR10_STOCK) s += "Noise tables are not stock (" + hex(nr10, 4) + "); power-cycle the camera. ";
   return s;
 }
@@ -214,7 +214,7 @@ Result<CameraStatus> Camera::status() {
                  : s.status_magic == STATUS_CLEAN_EXIT ? CameraStatus::OsState::CleanExit
                                                        : CameraStatus::OsState::Error;
       // Match kern_main.c:1435: DRAM can retain stale STATUS_RUNNING across a power cycle
-      // while siteA reverts to stock, so only treat Lightbulb OS as live if siteA is hooked.
+      // while siteA reverts to stock.
       s.os_running = (s.os_state == CameraStatus::OsState::Running) && !s.sitea_stock && !s.boot_hook_armed;
     } else {
       // Legacy layout as read by the old Studio bridge
@@ -440,8 +440,14 @@ Result<ApplyReport> Camera::apply(const Selections& sel, bool dry_run, const Ste
         }
         const uint32_t cur = now.value_or(0);
         if (op.kind == OpKind::Code32 && op.stock && cur != *op.stock && cur != op.val) {
-          rep.skipped.push_back("CODE32 mismatch @" + hex(addr, 9) + " cur=" + hex(cur) + " exp=" + hex(*op.stock));
-          continue;
+          bool other_choice = false;
+          for (size_t c = 1; c < p->choices.size() && !other_choice; ++c)
+            for (auto& cop : p->choices[c].ops)
+              if (cop.kind == OpKind::Code32 && cop.addr == addr && cop.val == cur) other_choice = true;
+          if (!other_choice) {
+            rep.skipped.push_back("CODE32 mismatch @" + hex(addr, 9) + " cur=" + hex(cur) + " exp=" + hex(*op.stock));
+            continue;
+          }
         }
         uint32_t tgt = (op.kind == OpKind::Dram32Rmw || op.kind == OpKind::Mmio32Rmw) ? ((cur & ~op.clear_mask) | op.val) : op.val;
         if (op.kind == OpKind::Code32) rep.has_code_writes = true;

@@ -14,7 +14,7 @@
  * ============================================================================ */
 
 #define LANTERN_SVC_ABI_MAJOR   0U
-#define LANTERN_SVC_ABI_MINOR   6U
+#define LANTERN_SVC_ABI_MINOR   9U
 
 #define LANTERN_SVC_DISP        (1U << 0)
 #define LANTERN_SVC_INPUT       (1U << 1)
@@ -171,8 +171,33 @@ typedef struct {
     uint8_t patch_cnr_otf_c_off;      /* 1 = Post-R2Y CNR OTF_C SW bypass (IM_CNR_OTF_Ctrl_C) */
     uint8_t patch_b2r_hpf_off;        /* 1 = B2R Demosaic HPF (+0x970) bit 0 = 0 */
     uint8_t keep_boot_hook;           /* 1 = arm volatile AF-ON+DISP SD boot hook on OS exit */
-    uint8_t ui_lang;                  /* 0 = English, 1 = Traditional Chinese (default 1) */
+    uint8_t show_experimental;        /* 0 = hide experimental patches until enabled in Settings */
+    /* RAW VIDEO choices, kept across boots in BULBCFG.TXT */
+    uint8_t raw_codec;                /* s5rv_codec_t */
+    uint8_t raw_crop;                 /* s5rv_crop_t */
+    uint8_t raw_mode;                 /* s5rv_rec_mode_t */
+    uint8_t raw_audio;                /* 1 = record mic audio into the clip */
+    uint8_t raw_split;                /* 0 = one file per take, 1 = new file every 3.5 GB (~4 min) */
+    uint8_t raw_hud;                  /* LRAW_HUD_* bits shown on the REC HUD */
+    uint8_t raw_iso_model;            /* manual ISO, as s5r2_iso_model_of (0 = not set) */
+    uint8_t raw_iso_camera;           /* 1 = follow the camera's ISO (raw_iso_model when unreadable) */
+    /* The camera's REC button as a k19 bank bit, learned in Settings > REC Button */
+    uint8_t  rec_bank;                /* 0..2 */
+    uint8_t  ui_lang;                 /* 0 = English, 1 = Traditional Chinese */
+    uint32_t rec_mask;                /* one bit; 0x800 in bank 0 until learned */
 } lantern_settings_t;
+
+#define LRAW_ISO_CAMERA 0xFFU         /* lantern_raw_rec_cfg_t.iso_model: read the camera's ISO */
+
+/* REC HUD items (lantern_settings_t.raw_hud) */
+#define LRAW_HUD_TIMECODE   (1U << 0) /* HH:MM:SS:FF record-run timecode (else MM:SS) */
+#define LRAW_HUD_CLIPNAME   (1U << 1) /* RAWnnn being written */
+#define LRAW_HUD_AUDIO      (1U << 2) /* L/R level meters */
+#define LRAW_HUD_HISTOGRAM  (1U << 3) /* 16-bin RAW histogram */
+#define LRAW_HUD_TECH       (1U << 4) /* fps, MB/s, encode ms */
+#define LRAW_HUD_GUIDES     (1U << 5) /* crop frame lines */
+#define LRAW_HUD_COUNT      6U
+#define LRAW_HUD_DEFAULT    0x3FU
 
 typedef struct {
     uint16_t tdnr_nr0_word;    /* live 0x1_0F88_3E7E */
@@ -225,6 +250,41 @@ typedef struct {
     uint16_t _pad;
     uint32_t time_ms;
 } lantern_input_ev_t;
+
+/* Display Probe: what goes through the firmware's GR plane commit (see kern_disp_own.c). */
+typedef struct {
+    uint32_t hits;
+    uint32_t last_ms;
+    uint64_t addr;            /* buffer address the firmware asked for */
+    uint32_t stride, w, h;    /* descriptor words +8/+0xC/+0x10 (set-descriptor calls only) */
+    uint32_t caller;          /* low 32 bits of the call site */
+} lantern_disp_plane_t;
+
+typedef struct {
+    int32_t  hook_rc;         /* 0 hooked; <0 why not (signature, cave busy, host) */
+    uint8_t  hooked;
+    uint8_t  own_on;          /* experiment requested */
+    uint8_t  own_effective;   /* a GR0 address register points at the private buffer */
+    uint8_t  pipes_seen;      /* bit per pipe with a GR0 commit */
+    uint32_t site_hits[4];    /* desc@3B7D0, desc@4E950, addr@3B7B4, addr@4E964 */
+    uint32_t redirected;      /* GR0 commits rewritten to the private buffer */
+    uint32_t unmapped;        /* GR0 commits while on that were not a Port-2 buffer */
+    uint32_t forced;          /* commits Lightbulb made itself to switch at once */
+    uint32_t uptime_ms;
+    uint64_t own_addr;        /* private buffer address as handed to the firmware */
+    lantern_disp_plane_t plane[4][2];   /* [pipe][0 = GR0, 1 = GR1] */
+    uint32_t gr0_reg[4];      /* GR0 address register (pipes seen, and pipe 1) */
+    uint32_t shadow_plane[4];
+    uint64_t shadow_addr[4];
+    uint64_t committed[4][2]; /* first 16 bytes of the committed descriptor */
+} lantern_disp_probe_t;
+
+/* A TSK4302 message kind seen while learning the REC button (not a k19 button packet). */
+typedef struct {
+    uint32_t src;
+    uint32_t event_id;
+    uint32_t count;
+} lantern_input_census_t;
 
 typedef void (*lantern_audio_mix_cb_t)(int16_t *dst_lr, uint32_t frames, uint32_t rate_hz);
 typedef void (*lantern_progress_cb_t)(size_t bytes_done, size_t max_bytes, void *ctx);
@@ -333,6 +393,170 @@ typedef struct {
     uint32_t disp_gr0_addr;
 } lantern_timing_sample_t;
 
+typedef struct {
+    uint64_t sensor_ptr;
+    uint64_t b2r0_addr;
+    uint64_t first_active_pwsa;
+    uint32_t first_active_stride;
+    uint32_t bytes_written;
+    uint8_t  sen_active_cnt;
+    uint8_t  sro_active_cnt;
+    uint8_t  b2b_active_cnt;
+    uint8_t  _pad;
+    char     first_active_name[20];
+    char     out_path[64];
+    char     detail[64];
+} lantern_raw_probe_summary_t;
+
+typedef void (*lantern_sd_bench_cb_t)(uint32_t pass_idx, uint32_t pass_total,
+                                      const char *chunk_label, uint32_t mbps_x10,
+                                      bool finished_pass, void *ctx);
+
+typedef struct {
+    uint32_t total_bytes;
+    uint32_t chunk_bytes;
+    uint32_t chunks_written;
+    uint32_t total_ms;
+    uint32_t mbps_x10;           /* Honest sustained MB/s * 10 (no FP/NEON in kernel!) */
+    uint32_t best_chunk_kib;     /* Winning dfs_write chunk size in KiB (64/256/1024/4096) */
+    uint32_t sweep_mbps_x10[4];  /* Per-size MB/s * 10 for [64K, 256K, 1M, 4M] */
+    uint32_t sustained_64m_mbps_x10;     /* 64 MiB sustained 4M endurance pass overall MB/s * 10 */
+    uint32_t sustained_tail_mbps_x10;    /* Last 48 MiB (post-SLC cache) MB/s * 10 */
+    uint32_t sustained_min_chunk_mbps_x10; /* Slowest single 4 MiB chunk MB/s * 10 */
+    uint32_t sustained_max_ms;           /* Worst 4 MiB chunk stall (ms) during 64 MiB pass */
+    uint32_t min_chunk_ms;
+    uint32_t avg_chunk_ms;
+    uint32_t max_chunk_ms;
+    char     out_path[64];
+    char     detail[64];
+} lantern_sd_bench_result_t;
+
+/* Copy of the Linux images that stay in RAM (kernel, DTB, both rootfs) to \DATA\LX*.BIN.
+ * Read-only: every page is checked with AT S1E1R before it is read. */
+typedef struct {
+    uint32_t regions_total;
+    uint32_t regions_ok;         /* written, re-read equal, size as expected */
+    uint32_t regions_changed;    /* memory changed while it was copied (still written) */
+    uint32_t total_bytes;
+    uint32_t total_ms;
+    char     out_path[64];       /* manifest \DATA\LXDUMP.TXT */
+    char     detail[64];
+} lantern_linux_dump_result_t;
+
+/* Memory snapshot (ISO probe): RTOS settings, program data, bss, heap and app memory to
+ * \DATA\MEMSNnn.BIN + .TXT, labelled with the ISO the camera was set to. Read-only. */
+typedef struct {
+    uint32_t index;              /* nn of MEMSNnn */
+    uint32_t iso_label;          /* ISO the user set on the camera before this snapshot */
+    uint32_t total_bytes;
+    uint32_t zero_pages;         /* 4 KiB pages that were not readable, written as zeros */
+    uint32_t total_ms;
+    char     out_path[64];
+    char     detail[64];
+} lantern_memsnap_result_t;
+
+typedef struct {
+    uint32_t width_px;
+    uint32_t height_lines;
+    uint32_t stride_bytes;
+    uint32_t frame_bytes;
+    uint32_t non_sentinel_bytes;
+    uint32_t elapsed_ms;
+    uint32_t sro_intflg;
+    uint32_t sen_intflg;
+    uint32_t crc32;
+    uint8_t  captured;           /* 1 if real non-sentinel pixels written to FRAME_POOL */
+    uint8_t  source;             /* 0=none, 1=SRO0, 2=SEN */
+    uint8_t  _pad[2];
+    char     out_path[64];
+    char     detail[64];
+} lantern_raw_tap_result_t;
+
+typedef struct {
+    uint32_t width_px;
+    uint32_t height_lines;
+    uint32_t non_sentinel[4];    /* [0]=16b baseline, [1]=12p_s4, [2]=12p_dw0, [3]=8b_s8 */
+    uint32_t elapsed_ms[4];
+    uint32_t intflg[4];
+    uint32_t bresp[4];
+    uint8_t  pass_mask;          /* bit i = candidate i captured non-sentinel pixels with bresp=0 */
+    uint8_t  _pad[3];
+    char     out_path[64];
+    char     detail[64];
+} lantern_raw_fmt_result_t;
+
+typedef struct {
+    uint8_t  codec_id;           /* s5rv_codec_t (0..8) */
+    uint8_t  crop_id;            /* s5rv_crop_t  (0..3) */
+    uint8_t  rec_mode;           /* s5rv_rec_mode_t (0=STREAM, 1=BURST) */
+    uint8_t  enable_payload_crc; /* 1=CRC32 each frame payload (BURST default), 0=skip for speed */
+    uint32_t max_frames;         /* 0 = unlimited in STREAM (until SET/DISP), or max banks in BURST */
+    uint64_t split_bytes;        /* 0 = one file per take; else roll over at this size (3.5 GiB ~ 4 min) */
+    uint8_t  enable_audio;       /* 1=record 48kHz 16-bit stereo as S5AU chunks inside the clip */
+    uint8_t  auto_quality;       /* 1=step down per frame when the card falls behind (lossless -> S5R2 HQ,
+                                  * S5R2 up its noise ladder, legacy LOG9/8 -> 7 -> 6) */
+    uint8_t  iso_model;          /* ISO as an S5RAW 2 noise model id (s5r2_iso_model_of), 0 = not set,
+                                  * LRAW_ISO_CAMERA = read the camera's ISO when recording starts */
+    uint8_t  _pad_cfg[5];
+} lantern_raw_rec_cfg_t;
+
+typedef struct {
+    uint32_t frames;
+    uint32_t dropped;
+    uint32_t elapsed_ms;
+    uint32_t fps_x10;
+    uint32_t last_enc_us;
+    uint32_t sd_mbps_x10;
+    uint64_t bytes_written;
+    uint32_t sensor_hz_x100;     /* measured V-blank rate * 100 (e.g. 2398, 2997, 5994) */
+    uint16_t clip_pct_x10;       /* true-RAW highlight clip % * 10 (0..1000) */
+    uint16_t rem_sec;            /* estimated remaining seconds before 3.5 GiB segment split */
+    uint8_t  phase;              /* 0=CAPTURING, 1=FLUSHING */
+    uint8_t  segment_idx;        /* 0-based seamless auto-split segment index */
+    uint8_t  hist16[16];         /* normalized 0..24 bar heights for 16-bin RAW histogram */
+    uint8_t  audio_active;       /* 1=internal/ext mic 48kHz PCM DMA active */
+    uint8_t  audio_peak_pct;     /* 0..100 live mic peak level for HUD meter */
+    uint8_t  audio_full;         /* 1=the audio buffer is full: the WAV ends here, video goes on */
+    uint8_t  codec_now;          /* codec of the latest frame (changes in AUTO quality) */
+    uint16_t audio_rem_sec;      /* seconds of audio buffer left (0xFFFF = not known yet) */
+    uint32_t overruns;           /* frames lost because encode+write took longer than a frame */
+    uint8_t  audio_peak_r_pct;   /* 0..100 right-channel peak (audio_peak_pct is left) */
+    uint8_t  split_on;           /* 1 = rem_sec counts down to the next file split */
+    uint16_t clip_idx;           /* nnn of the RAWnnn.BIN being written */
+} lantern_raw_rec_progress_t;
+
+typedef bool (*lantern_raw_rec_cb_t)(const lantern_raw_rec_progress_t *prog, void *ctx);
+
+typedef struct {
+    uint32_t width_px;
+    uint32_t height_lines;
+    uint32_t frames_recorded;
+    uint32_t frames_dropped;
+    uint32_t duration_ms;
+    uint32_t fps_x10;
+    uint32_t avg_enc_us;
+    uint32_t max_enc_us;
+    uint32_t sd_mbps_x10;
+    uint32_t sd_wait_ms;
+    uint64_t total_bytes;
+    uint32_t sensor_hz_x100;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    uint32_t audio_bytes;        /* PCM bytes written to RAWnnn.WAV (0 if audio off/failed) */
+    uint32_t audio_cb_hits;      /* DMA audio capture blocks received */
+    uint16_t clip_pct_x10;
+    uint8_t  segments_written;
+    uint8_t  codec_id;
+    uint8_t  crop_id;
+    uint8_t  rec_mode;
+    uint8_t  stop_reason;        /* 0=user/max_frames, 1=timeout, 2=bresp, 3=io_err, 4=busy */
+    uint8_t  audio_enabled;      /* 1 if audio capture ran */
+    char     clip_path[64];
+    char     wav_path[64];
+    char     txt_path[64];
+    char     detail[64];
+} lantern_raw_rec_result_t;
+
 typedef enum {
     LANTERN_JOB_QUEUED    = 0,
     LANTERN_JOB_RUNNING   = 1,
@@ -342,11 +566,18 @@ typedef enum {
 } lantern_job_state_t;
 
 typedef enum {
-    LANTERN_JOB_KIND_REGSNAP = 1,
-    LANTERN_JOB_KIND_EXPORT  = 2,
-    LANTERN_JOB_KIND_HEALTH  = 3,
-    LANTERN_JOB_KIND_FRAME   = 4,
-    LANTERN_JOB_KIND_RECIPE  = 5,
+    LANTERN_JOB_KIND_REGSNAP   = 1,
+    LANTERN_JOB_KIND_EXPORT    = 2,
+    LANTERN_JOB_KIND_HEALTH    = 3,
+    LANTERN_JOB_KIND_FRAME     = 4,
+    LANTERN_JOB_KIND_RECIPE    = 5,
+    LANTERN_JOB_KIND_RAW_PROBE = 6,
+    LANTERN_JOB_KIND_SD_BENCH  = 7,
+    LANTERN_JOB_KIND_RAW_TAP   = 8,
+    LANTERN_JOB_KIND_RAW_FMT   = 9,
+    LANTERN_JOB_KIND_RAW_REC   = 10,
+    LANTERN_JOB_KIND_LINUX_DUMP = 11,
+    LANTERN_JOB_KIND_MEMSNAP    = 12,
 } lantern_job_kind_t;
 
 /* B8: First-class result vocabulary (unknown is NEVER zero!) */
@@ -462,6 +693,15 @@ typedef struct lantern_svc_table {
     const lantern_reg_desc_t *(*capture_reg_table)(size_t *out_count);
     void     (*capture_timing_sample)(lantern_timing_sample_t *out);
     int      (*capture_frame_probe)(lantern_frame_probe_t *out);
+    int      (*capture_raw_probe_export)(lantern_raw_probe_summary_t *out);
+    int      (*capture_sd_bench)(uint32_t total_mib, lantern_sd_bench_result_t *out);
+    int      (*capture_sd_bench_prog)(uint32_t total_mib, lantern_sd_bench_result_t *out,
+                                      lantern_sd_bench_cb_t cb, void *cb_ctx);
+    int      (*capture_raw_tap_1frame)(lantern_raw_tap_result_t *out);
+    int      (*capture_raw_fmt_probe)(lantern_raw_fmt_result_t *out);
+    int      (*capture_raw_record)(const lantern_raw_rec_cfg_t *cfg, lantern_raw_rec_result_t *out,
+                                   lantern_raw_rec_cb_t cb, void *cb_ctx);
+    int      (*capture_audio_in_probe)(char *detail_out, size_t detail_cap);
 
     /* LANTERN_SVC_DATASET */
     uint32_t (*dataset_count)(void);
@@ -479,6 +719,25 @@ typedef struct lantern_svc_table {
     int      (*settings_apply)(const lantern_settings_t *next);
     void     (*get_isp_status)(lantern_isp_status_t *out);
     int      (*settings_save_sd)(void);
+
+    /* LANTERN_SVC_CAPTURE, ABI 0.7: appended so the older layout stays valid */
+    int      (*capture_linux_dump)(lantern_linux_dump_result_t *out, lantern_progress_cb_t cb, void *ctx);
+
+    /* LANTERN_SVC_CAPTURE, ABI 0.8 */
+    int      (*capture_memsnap)(uint32_t iso_label, lantern_memsnap_result_t *out,
+                                lantern_progress_cb_t cb, void *ctx);
+
+    /* LANTERN_SVC_INPUT, ABI 0.9: raw button banks and REC button learning */
+    void     (*input_raw_banks)(uint32_t out[3]);
+    void     (*input_rec_learn_start)(void);
+    int      (*input_rec_learn_state)(uint8_t *bank, uint32_t *mask);
+    void     (*input_rec_learn_stop)(void);
+    uint32_t (*input_census)(lantern_input_census_t *out, uint32_t cap);
+
+    /* LANTERN_SVC_DISP, ABI 0.9: display commit probe and the own-GR0 experiment */
+    int      (*disp_probe)(lantern_disp_probe_t *out);
+    int      (*disp_own_set)(bool on);
+    void     (*disp_probe_log)(void);
 } lantern_svc_table_t;
 
 #endif /* LANTERN_SVC_H */

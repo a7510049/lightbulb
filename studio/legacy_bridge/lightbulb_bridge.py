@@ -887,7 +887,7 @@ class MockTransport:
 
     def read_bytes(self, va: int, length: int) -> bytes:
         if va == LOG_RING_UNCACHED:
-            msg = b"=== Lightbulb OS v1.6.2 (MC8223-FW3.7) MOCK LOG ===\nAUDIT: op66=0xaa0003e4 siteA=0x97fffcac siteB=0x97f09ebc -> PASS\nPATCH: precompiled patches registered\n"
+            msg = b"=== Lightbulb OS v1.8 (MC8223-FW3.7) MOCK LOG ===\nAUDIT: op66=0xaa0003e4 siteA=0x97fffcac siteB=0x97f09ebc -> PASS\nPATCH: precompiled patches registered\n"
             return msg.ljust(min(length, 512), b"\x00")
         out = bytearray()
         for off in range(0, length, 4):
@@ -995,7 +995,7 @@ def cmd_catalog(_args: argparse.Namespace) -> Dict[str, Any]:
     bulb_exists = BULB_BIN.is_file()
     return {
         "ok": True,
-        "os_version": "Lightbulb OS v1.6.2",
+        "os_version": "Lightbulb OS v1.8",
         "fw_target": "MC8223 FW 3.7",
         "bulb_bin": {
             "path": str(BULB_BIN),
@@ -1293,7 +1293,7 @@ def cmd_boot(args: argparse.Namespace) -> Dict[str, Any]:
     if args.warm:
         cmd.append("--warm")
     if args.mock:
-        return {"ok": True, "mock": True, "cmd": " ".join(cmd), "stdout": "[MOCK] Lightbulb OS v1.6.2 BG-OSAL booted cleanly!"}
+        return {"ok": True, "mock": True, "cmd": " ".join(cmd), "stdout": "[MOCK] Lightbulb OS v1.8 BG-OSAL booted cleanly!"}
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=45, cwd=str(REPO_ROOT))
     return {"ok": p.returncode == 0, "returncode": p.returncode, "stdout": p.stdout, "stderr": p.stderr}
 

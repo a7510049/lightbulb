@@ -18,7 +18,7 @@
 #include "lantern_mod.h"
 #include "lantern_patch.h"
 
-#define PATCH_VIS_ROWS   7
+#define PATCH_VIS_ROWS   5
 #define PATCH_MAX_ROWS   (LANTERN_MAX_PATCHES + 6U)
 
 typedef enum {
@@ -53,9 +53,9 @@ static int          g_row_count = 0;
 static int          g_sel = 0;
 static int          g_scroll = 0;
 static bool         g_dirty = true;
-static char         g_banner[128] = "";
+static char         g_banner[76] = "L/R/SET changes patch  |  DISP switches category tab";
 static uint8_t      g_banner_col = LCOL_CYAN;
-static char         g_summary[64] = "原廠 (0 項啟用)";
+static char         g_summary[64] = "STOCK (0 active)";
 
 typedef struct {
     const char *id;
@@ -164,6 +164,25 @@ static const char *patch_disp_choice(const lantern_patch_t *p, uint8_t idx)
     return lbl;
 }
 
+/* Limit the width without splitting a UTF-8 character. CJK uses two ASCII cells. */
+static void copy_label(char *out, const char *text, unsigned cells)
+{
+    while (*text && cells) {
+        unsigned char first = (unsigned char)*text;
+        unsigned bytes = first < 0x80 ? 1U : first < 0xE0 ? 2U : first < 0xF0 ? 3U : 4U;
+        unsigned width = bytes == 1U ? 1U : 2U;
+        if (width > cells) break;
+        unsigned n = 1U;
+        while (n < bytes && ((unsigned char)text[n] & 0xC0U) == 0x80U) ++n;
+        if (n != bytes) break;
+        memcpy(out, text, bytes);
+        out += bytes;
+        text += bytes;
+        cells -= width;
+    }
+    *out = '\0';
+}
+
 static const char *group_disp_label(uint8_t g)
 {
     if (!os_is_zh()) return kern_patches_group_label(g);
@@ -266,6 +285,12 @@ static void apply_master_preset(int preset)
 
 static void rebuild_rows(void)
 {
+    const lantern_settings_t *s = kern_get_settings();
+    bool allow_exp = (s && s->show_experimental != 0U);
+    if (!allow_exp && g_group == LPATCH_GRP_EXPERIMENTAL) {
+        g_group = LPATCH_GRP_ALL;
+    }
+
     g_row_count = 0;
     if (g_group == LPATCH_GRP_ALL || g_group == LPATCH_GRP_ISP_NR) {
         g_rows[g_row_count++] = (patch_row_t){ RK_MASTER_PRESET, 0U };
@@ -276,6 +301,7 @@ static void rebuild_rows(void)
     for (uint32_t i = 0; i < np && g_row_count < (int)PATCH_MAX_ROWS - 4; i++) {
         const lantern_patch_t *p = kern_patches_get(i);
         if (!p) continue;
+        if (!allow_exp && p->group == LPATCH_GRP_EXPERIMENTAL) continue;
         if (g_group == LPATCH_GRP_ALL || p->group == g_group) {
             g_rows[g_row_count++] = (patch_row_t){ RK_PATCH, i };
             matched++;
@@ -309,8 +335,7 @@ static void update_banner_for_selection(void)
         uint16_t m = 0, f = 0, n = 0;
         kern_patches_get_precond_diag(&m, &f, &n);
         snprintf(g_banner, sizeof(g_banner),
-                 os_is_zh() ? "安全檢查失敗: M=%04X F=%04X N=%04X"
-                            : "GUARD FAIL: M=%04X(0157) F=%04X(0374) N=%04X(A680)",
+                 "GUARD FAIL: M=%04X(0157) F=%04X(0374) N=%04X(A680)",
                  (unsigned)m, (unsigned)f, (unsigned)n);
         g_banner_col = LCOL_RED;
         return;
@@ -319,55 +344,47 @@ static void update_banner_for_selection(void)
     const patch_row_t *r = &g_rows[g_sel];
     switch (r->kind) {
         case RK_MASTER_PRESET:
-            snprintf(g_banner, sizeof(g_banner), "%s",
-                     os_tr("ALL NR+SHARP OFF turns every stage off (closest to RAW)",
-                           "一鍵關閉全部降噪與銳化（最接近原始 RAW 畫質）"));
+            snprintf(g_banner, sizeof(g_banner),
+                     os_tr("ALL NR+SHARP OFF turns every stage off (closest to RAW)", "一鍵關閉全部降噪與銳化（最接近原始 RAW 畫質）"));
             g_banner_col = LCOL_CYAN;
             break;
         case RK_PATCH: {
             const lantern_patch_t *p = kern_patches_get(r->patch_idx);
-            const char *d = patch_disp_desc(p);
-            if (d && d[0]) {
-                snprintf(g_banner, sizeof(g_banner), "%s", d);
+            if (p && patch_disp_desc(p)[0]) {
+                snprintf(g_banner, sizeof(g_banner), "%s", patch_disp_desc(p));
                 g_banner_col = LCOL_CYAN;
             }
             break;
         }
         case RK_EMPTY_HINT:
-            snprintf(g_banner, sizeof(g_banner), "%s", os_tr("Nothing in this tab yet", "此分頁目前沒有項目"));
+            snprintf(g_banner, sizeof(g_banner),
+                     os_tr("Nothing in this tab yet", "此分頁目前沒有項目"));
             g_banner_col = LCOL_YELLOW;
             break;
         case RK_TDNR_SCOPE:
-            snprintf(g_banner, sizeof(g_banner), "%s",
-                     os_tr("NR 0..7 covers menu NR -5..+2; NR 0 covers menu NR -5 only",
-                           "NR 0..7 涵蓋選單 NR -5..+2；NR 0 僅涵蓋 NR -5"));
+            snprintf(g_banner, sizeof(g_banner),
+                     os_tr("NR 0..7 covers menu NR -5..+2; NR 0 covers menu NR -5 only", "NR 0..7 涵蓋選單 NR -5..+2；NR 0 僅涵蓋 NR -5"));
             g_banner_col = LCOL_CYAN;
             break;
         case RK_KEEP_ON_EXIT:
-            snprintf(g_banner, sizeof(g_banner), "%s",
-                     os_tr("KEEP ACTIVE keeps patches running after unloading Lightbulb OS",
-                           "保持啟用：卸載 Lightbulb OS 後繼續保留目前修補"));
+            snprintf(g_banner, sizeof(g_banner),
+                     os_tr("KEEP ACTIVE keeps patches running after unloading Lightbulb OS", "保持啟用：卸載 Lightbulb OS 後繼續保留目前修補"));
             g_banner_col = LCOL_CYAN;
             break;
         case RK_EXIT_TO_REC:
-            snprintf(g_banner, sizeof(g_banner), "%s",
-                     os_tr("Unloads OS (0 crashes!) + arms AF-ON+DISP SD reboot hook",
-                           "安全卸載 OS 返回錄影並啟用 AF-ON+DISP 快捷重啟"));
+            snprintf(g_banner, sizeof(g_banner),
+                     os_tr("Unloads OS (0 crashes!) + arms AF-ON+DISP SD reboot hook", "安全卸載 OS 返回錄影並啟用 AF-ON+DISP 快捷重啟"));
             g_banner_col = LCOL_GREEN;
             break;
         case RK_SAVE_SD:
-            if (os_is_zh())
-                snprintf(g_banner, sizeof(g_banner), "將目前修補設定儲存至 SD 卡 (下次啟動自動套用)");
-            else
-                snprintf(g_banner, sizeof(g_banner),
-                         "Save current patch choices to %s (auto-applied on boot)",
-                         LANTERN_CFG_SD_PATH);
+            snprintf(g_banner, sizeof(g_banner),
+                     "Save current patch choices to %s (auto-applied on boot)",
+                     LANTERN_CFG_SD_PATH);
             g_banner_col = LCOL_GREEN;
             break;
         case RK_RESTORE_ALL:
-            snprintf(g_banner, sizeof(g_banner), "%s",
-                     os_tr("Undo every active patch back to Panasonic stock values",
-                           "將所有啟用中的修補還原為 Panasonic 原廠預設值"));
+            snprintf(g_banner, sizeof(g_banner),
+                     os_tr("Undo every active patch back to Panasonic stock values", "將所有啟用中的修補還原為 Panasonic 原廠預設值"));
             g_banner_col = LCOL_YELLOW;
             break;
         default:
@@ -379,17 +396,10 @@ static void refresh_summary(void)
 {
     int mp = detect_master_preset();
     uint8_t cnt = kern_active_patch_count();
-    if (os_is_zh()) {
-        if (cnt == 0U)                        snprintf(g_summary, sizeof(g_summary), "原廠預設 (0 項啟用)");
-        else if (mp == MPRESET_CLEAN_3DNR)    snprintf(g_summary, sizeof(g_summary), "3DNR 已關閉 (即時 Alpha)");
-        else if (mp == MPRESET_DISABLE_ALL)   snprintf(g_summary, sizeof(g_summary), "全部降噪與銳化已關閉 (%u)", (unsigned)cnt);
-        else                                  snprintf(g_summary, sizeof(g_summary), "自訂 (%u 項修補啟用中)", (unsigned)cnt);
-    } else {
-        if (cnt == 0U)                        snprintf(g_summary, sizeof(g_summary), "STOCK (0 patches)");
-        else if (mp == MPRESET_CLEAN_3DNR)    snprintf(g_summary, sizeof(g_summary), "3DNR OFF (100%% LIVE ALPHA)");
-        else if (mp == MPRESET_DISABLE_ALL)   snprintf(g_summary, sizeof(g_summary), "ALL NR + SHARP DISABLED (%u)", (unsigned)cnt);
-        else                                  snprintf(g_summary, sizeof(g_summary), "CUSTOM (%u patches ON)", (unsigned)cnt);
-    }
+    if (cnt == 0U)                        snprintf(g_summary, sizeof(g_summary), "STOCK (0 patches)");
+    else if (mp == MPRESET_CLEAN_3DNR)    snprintf(g_summary, sizeof(g_summary), "3DNR OFF (100%% LIVE ALPHA)");
+    else if (mp == MPRESET_DISABLE_ALL)   snprintf(g_summary, sizeof(g_summary), "ALL NR + SHARP DISABLED (%u)", (unsigned)cnt);
+    else                                  snprintf(g_summary, sizeof(g_summary), "CUSTOM (%u patches ON)", (unsigned)cnt);
 }
 
 static void render_patches(void)
@@ -403,84 +413,56 @@ static void render_patches(void)
     if (g_sel >= g_scroll + PATCH_VIS_ROWS) g_scroll = g_sel - PATCH_VIS_ROWS + 1;
     if (g_scroll < 0) g_scroll = 0;
 
-    int sy_font = s->ui_large_font ? 2 : 1;
-    int ty_off  = s->ui_large_font ? 9 : 13;
+    int sx_font = s->ui_large_font ? 2 : 1;
+    int sy_font = 2;
 
     kern_disp_clear(th->bg);
 
-    /* Top Header (y=0..40) */
-    kern_disp_fill_rect(0, 0, 720, 40, th->header_bg);
-    kern_disp_fill_rect(0, 40, 720, 1, th->border);
-    kern_disp_draw_text_ex(16, 8, os_tr("CAMERA PATCHES", "相機修補項目"), th->fg, LCOL_TRANSP, 2, 2);
+    /* Top Header (y=0..46) */
+    kern_disp_fill_rect(0, 0, 720, 46, th->header_bg);
+    kern_disp_fill_rect(0, 46, 720, 2, th->accent);
+    kern_disp_draw_text_ex(18, 14, os_tr("CAMERA PATCHES", "相機修補項目"), th->fg, LCOL_TRANSP, 2, 2);
 
-    char badge[32];
+    char badge[24];
     if (!isp.preconditions_ok) {
-        snprintf(badge, sizeof(badge), "%s", os_tr("GUARD FAIL", "檢查失敗"));
-        kern_disp_fill_rect(572, 6, 136, 28, th->err);
+        snprintf(badge, sizeof(badge), "GUARD ERR");
+        kern_disp_draw_text_ex(536, 14, badge, th->err, LCOL_TRANSP, 2, 2);
     } else {
-        snprintf(badge, sizeof(badge), os_is_zh() ? "%u/%u 啟用" : "%u/%u ON",
-                 (unsigned)isp.active_patches, (unsigned)kern_patches_count());
-        kern_disp_fill_rect(572, 6, 136, 28, isp.active_patches ? th->warn : th->ok);
+        snprintf(badge, sizeof(badge), "%u/%u ON", (unsigned)isp.active_patches, (unsigned)kern_patches_count());
+        kern_disp_draw_text_ex(564, 14, badge, isp.active_patches ? th->warn : th->ok, LCOL_TRANSP, 2, 2);
     }
-    kern_disp_draw_text_ex(582, s->ui_large_font ? 12 : 16, badge, LCOL_BLACK, LCOL_TRANSP, 1, sy_font);
 
-    /* Live Hardware Readback Strip (all 5 proven-active V-Log stages) */
-    kern_disp_fill_rect(12, 44, 696, 46, th->panel_bg);
-    kern_disp_draw_rect(12, 44, 696, 46, th->border);
-
-    char line1[96], line2[96];
-    snprintf(line1, sizeof(line1), "3DNR: W=%u %s  |  YNR:%s  EdgeNR:%s  |  GUARD:%s",
-             (unsigned)isp.tdnr0_wght0,
-             (isp.tdnr_alphasel & 1U) ? "BYP" : "AUTO",
-             (isp.r2y_ynr_ctl & 3U) ? "ON" : "OFF",
-             (isp.r2y_edgenr_ctl & 1U) ? "ON" : "OFF",
-             isp.preconditions_ok ? "OK" : "FAIL");
-    snprintf(line2, sizeof(line2), "SHARP(H/M/L): %u/%u/%u  |  ChromaNR:%s  HPF:%s  |  %s",
-             (unsigned)(isp.r2y_high_edge & 1U),
-             (unsigned)(isp.r2y_med_edge & 1U),
-             (unsigned)(isp.r2y_low_edge & 1U),
-             (isp.cnr_otf_c_en & 1U) ? "ON" : "OFF",
-             (isp.b2r_hpf_ctl & 1U) ? "ON" : "OFF",
-             isp.imx410_label);
-    kern_disp_draw_text_ex(22, s->ui_large_font ? 49 : 53, line1, isp.preconditions_ok ? th->accent : th->err, LCOL_TRANSP, 1, sy_font);
-    kern_disp_draw_text_ex(22, s->ui_large_font ? 69 : 72, line2, th->fg, LCOL_TRANSP, 1, sy_font);
-
-    /* Category Filter Tabs Bar (y=94..120) */
-    static const int k_tab_w[LPATCH_GRP_COUNT] = { 84, 124, 144, 144, 176 };
-    int tx = 12;
-    for (uint8_t g = 0; g < LPATCH_GRP_COUNT; g++) {
+    /* Clean Single-Line Category Tabs (y=54..90; EXP hidden unless unlocked in Settings!) */
+    static const char *const k_grp_short[LPATCH_GRP_COUNT] = { "ALL", "NR", "SHARP", "MODES", "EXP" };
+    static const int k_tab_w[LPATCH_GRP_COUNT] = { 96, 92, 134, 134, 108 };
+    uint8_t vis_grps = s->show_experimental ? LPATCH_GRP_COUNT : (LPATCH_GRP_COUNT - 1U);
+    int tx = 18;
+    for (uint8_t g = 0; g < vis_grps; g++) {
         bool act = (g == g_group);
         uint8_t tbg = act ? th->sel_bg : th->panel_bg;
         uint8_t tfg = act ? th->sel_fg : th->fg_dim;
-        kern_disp_fill_rect(tx, 94, k_tab_w[g], 26, tbg);
-        kern_disp_draw_rect(tx, 94, k_tab_w[g], 26, act ? th->sel_border : th->border);
-        kern_disp_draw_text_ex(tx + 14, s->ui_large_font ? 99 : 103, group_disp_label(g), tfg, LCOL_TRANSP, 1, sy_font);
-        tx += k_tab_w[g] + 6;
+        kern_disp_fill_rect(tx, 54, k_tab_w[g], 36, tbg);
+        kern_disp_draw_rect(tx, 54, k_tab_w[g], 36, act ? th->sel_border : th->border);
+        kern_disp_draw_text_ex(tx + 14, 64, os_is_zh() ? group_disp_label(g) : k_grp_short[g], tfg, LCOL_TRANSP, 2, 2);
+        tx += k_tab_w[g] + 10;
     }
 
-    static const char *const k_mp_names_en[5] = {
-        "STOCK (CAMERA DEFAULT)",
-        "CLEAN 3DNR ONLY (DRAM)",
-        "ALL NR+SHARP OFF (SW)",
-        "TEST: MAX SMOOTH (DRAM)",
+    static const char *const k_mp_names[5] = {
+        "STOCK",
+        "3DNR OFF",
+        "ALL OFF",
+        "MAX SMOOTH",
         "CUSTOM",
     };
-    static const char *const k_mp_names_zh[5] = {
-        "原廠預設",
-        "僅關閉 3DNR 降噪",
-        "全部降噪與銳化關閉",
-        "測試：最大平滑",
-        "自訂設定",
-    };
 
-    /* Dynamic Scrollable Patch List (y=126..392) */
+    /* Spacious Scrollable Patch List (5 tall 52px rows, y=98..388, bold 16x16!) */
     for (int v = 0; v < PATCH_VIS_ROWS; v++) {
         int i = g_scroll + v;
         if (i >= g_row_count) break;
         const patch_row_t *r = &g_rows[i];
-        int y = 126 + v * 38;
+        int y = 98 + v * 58;
         bool sel = (i == g_sel);
-        uint8_t rbg = sel ? th->sel_bg : th->panel_bg;
+        uint8_t rbg = sel ? th->sel_bg : th->card_bg;
         uint8_t rfg = sel ? th->sel_fg : th->fg;
         uint8_t vfg = sel ? th->sel_fg : th->accent;
 
@@ -492,85 +474,81 @@ static void render_patches(void)
         switch (r->kind) {
             case RK_MASTER_PRESET: {
                 int mp = detect_master_preset();
-                snprintf(label, sizeof(label), "%s", os_tr("Master Preset", "一鍵整合預設"));
-                snprintf(val, sizeof(val), "%s", os_is_zh() ? k_mp_names_zh[mp] : k_mp_names_en[mp]);
+                snprintf(label, sizeof(label), os_tr("Master Preset", "一鍵整合預設"));
+                snprintf(val, sizeof(val), "%s", k_mp_names[mp]);
                 if (!sel && mp != MPRESET_STOCK) vfg = th->warn;
                 break;
             }
             case RK_PATCH: {
                 const lantern_patch_t *p = kern_patches_get(r->patch_idx);
                 if (p) {
-                    snprintf(label, sizeof(label), "%s", patch_disp_name(p));
-                    snprintf(val, sizeof(val), "%s", patch_disp_choice(p, p->cur_choice));
+                    copy_label(label, patch_disp_name(p), 22);
+                    copy_label(val, patch_disp_choice(p, p->cur_choice), 14);
                     if (!sel) vfg = (p->cur_choice != 0U) ? th->warn : th->accent;
                 }
                 break;
             }
             case RK_EMPTY_HINT:
-                snprintf(label, sizeof(label), "%s", os_tr("Nothing here yet", "尚無項目"));
+                snprintf(label, sizeof(label), os_tr("Nothing here yet", "尚無項目"));
                 snprintf(val, sizeof(val), "-");
                 if (!sel) vfg = th->fg_dim;
                 break;
             case RK_TDNR_SCOPE:
-                snprintf(label, sizeof(label), "%s", os_tr("3DNR Table Scope", "3DNR 表格作用範圍"));
-                snprintf(val, sizeof(val), "%s",
-                         s->tdnr_all_floor ? os_tr("NR -5..+2 (0..7)", "NR -5..+2 (全部)")
-                                           : os_tr("NR -5 ONLY (0)", "僅 NR -5 (槽位 0)"));
+                snprintf(label, sizeof(label), "%s", os_tr("3DNR Scope", "3DNR 作用範圍"));
+                snprintf(val, sizeof(val), "%s", s->tdnr_all_floor ? "NR -5..+2" : "NR -5 ONLY");
                 break;
             case RK_KEEP_ON_EXIT:
-                snprintf(label, sizeof(label), "%s", os_tr("When Exiting OS", "離開 OS 時"));
-                snprintf(val, sizeof(val), "%s",
-                         s->tdnr_keep_on_exit ? os_tr("KEEP PATCHES ON", "保留修補繼續生效")
-                                              : os_tr("RESTORE STOCK", "還原原廠數值"));
+                snprintf(label, sizeof(label), "%s", os_tr("On Exit OS", "結束 OS 時"));
+                snprintf(val, sizeof(val), "%s", s->tdnr_keep_on_exit ? "KEEP ON" : "STOCK");
                 break;
             case RK_EXIT_TO_REC:
-                snprintf(label, sizeof(label), "%s", os_tr("[REC] Keep Patches & Exit OS", "[錄影] 保留修補並返回錄影"));
-                snprintf(val, sizeof(val), "%s", os_tr("AF-ON+DISP REBOOTS", "AF-ON+DISP 可重啟"));
+                snprintf(label, sizeof(label), "%s", os_tr("Keep & Exit OS", "保留修補並結束"));
+                snprintf(val, sizeof(val), os_tr("PRESS SET", "按 SET 執行"));
                 if (!sel) vfg = th->ok;
                 break;
             case RK_SAVE_SD:
-                snprintf(label, sizeof(label), "%s", os_tr("[SAVE] Save Patches to SD", "[儲存] 儲存修補至 SD 卡"));
-                snprintf(val, sizeof(val), "%s", os_tr("PRESS SET", "按 SET 執行"));
+                snprintf(label, sizeof(label), "%s", os_tr("Save to SD", "儲存至 SD 卡"));
+                snprintf(val, sizeof(val), os_tr("PRESS SET", "按 SET 執行"));
                 if (!sel) vfg = th->ok;
                 break;
             case RK_RESTORE_ALL:
-                snprintf(label, sizeof(label), "%s", os_tr("[RESET] Restore All Stock", "[重設] 全部還原原廠"));
-                snprintf(val, sizeof(val), "%s", os_tr("PRESS SET", "按 SET 執行"));
+                snprintf(label, sizeof(label), "%s", os_tr("Restore Stock", "還原原廠值"));
+                snprintf(val, sizeof(val), os_tr("PRESS SET", "按 SET 執行"));
                 if (!sel) vfg = th->ok;
                 break;
             default:
                 break;
         }
 
-        kern_disp_fill_rect(14, y, 682, 34, rbg);
-        kern_disp_draw_rect(14, y, 682, 34, sel ? th->sel_border : th->border);
-        kern_disp_draw_text_ex(24, y + ty_off, label, rfg, LCOL_TRANSP, 1, sy_font);
-        kern_disp_draw_text_ex(378, y + ty_off, val, vfg, LCOL_TRANSP, 1, sy_font);
+        kern_disp_fill_rect(18, y, 676, 52, rbg);
+        kern_disp_draw_rect(18, y, 676, 52, sel ? th->sel_border : th->border);
+        if (sel) kern_disp_draw_rect(19, y + 1, 674, 50, th->sel_border);
+        kern_disp_draw_text_ex(30, y + 18, label, rfg, LCOL_TRANSP, sx_font, sy_font);
+        kern_disp_draw_text_ex(432, y + 18, val, vfg, LCOL_TRANSP, sx_font, sy_font);
     }
 
     /* Scrollbar */
     if (g_row_count > PATCH_VIS_ROWS) {
-        int sb_y = 126, sb_h = PATCH_VIS_ROWS * 38 - 4;
+        int sb_y = 98, sb_h = PATCH_VIS_ROWS * 58 - 6;
         kern_disp_fill_rect(702, sb_y, 6, sb_h, th->border);
         int th_h = (sb_h * PATCH_VIS_ROWS) / g_row_count;
-        if (th_h < 18) th_h = 18;
+        if (th_h < 22) th_h = 22;
         int th_y = sb_y + (sb_h * g_scroll) / g_row_count;
         if (th_y + th_h > sb_y + sb_h) th_y = sb_y + sb_h - th_h;
         kern_disp_fill_rect(702, th_y, 6, th_h, th->accent);
     }
 
-    /* Plain-English Status / Description Banner (y=398..434) */
-    kern_disp_fill_rect(12, 398, 696, 34, th->panel_bg);
-    kern_disp_draw_rect(12, 398, 696, 34, th->border);
-    kern_disp_draw_text_ex(20, s->ui_large_font ? 407 : 411, g_banner, g_banner_col, LCOL_TRANSP, 1, sy_font);
+    /* Clean Status Banner (y=390..426) */
+    kern_disp_fill_rect(18, 390, 684, 36, th->panel_bg);
+    kern_disp_draw_rect(18, 390, 684, 36, th->border);
+    kern_disp_draw_text_ex(28, 400, g_banner, g_banner_col, LCOL_TRANSP, 1, 2);
 
-    /* Footer (y=440..480) */
-    kern_disp_fill_rect(0, 440, 720, 40, th->header_bg);
-    kern_disp_fill_rect(0, 440, 720, 1, th->border);
-    kern_disp_draw_text_ex(14, s->ui_large_font ? 452 : 456,
-        os_tr("UP/DN:Select  L/R/SET:Toggle  DISP:Tab  Q:Home",
-              "上下:選擇  左右/SET:切換  DISP:分頁  Q:主畫面"),
-        th->fg_dim, LCOL_TRANSP, 1, sy_font);
+    /* Footer (y=434..480) */
+    kern_disp_fill_rect(0, 434, 720, 46, th->header_bg);
+    kern_disp_fill_rect(0, 434, 720, 2, th->border);
+    kern_disp_draw_text_ex(18, 449,
+        "U/D:Sel L/R:Chg DISP:Tab Q:Home",
+        th->fg_dim, LCOL_TRANSP, 2, 2);
     kern_disp_commit();
 }
 
@@ -593,23 +571,15 @@ static void adjust_selected_row(int dir)
             uint32_t problems = kern_patches_problem_count() - problems0;
             if (problems != 0U) {
                 /* Say which one failed instead of showing a preset that is only half on. */
-                snprintf(g_banner, sizeof(g_banner),
-                         os_is_zh() ? "%u 項失敗：%s" : "%u failed. Last: %s",
-                         (unsigned)problems, kern_patches_last_note());
+                snprintf(g_banner, sizeof(g_banner), "%u failed. Last: %s", (unsigned)problems,
+                         kern_patches_last_note());
                 g_banner_col = LCOL_RED;
                 break;
             }
-            if (os_is_zh()) {
-                snprintf(g_banner, sizeof(g_banner), "%s",
-                         nxt == MPRESET_DISABLE_ALL ? "已全部關閉：所有降噪、柔化與銳化階段皆已停用"
-                       : nxt == MPRESET_CLEAN_3DNR  ? "已關閉 3DNR：透過 IM_3DNR_Set_Alpha 即時 0% 降噪"
-                                                    : "已還原：所有相機修補恢復為原廠預設");
-            } else {
-                snprintf(g_banner, sizeof(g_banner),
-                         nxt == MPRESET_DISABLE_ALL ? "ALL OFF: every volatile NR, softening and sharpening stage"
-                       : nxt == MPRESET_CLEAN_3DNR  ? "3DNR OFF: 100%% live frame via IM_3DNR_Set_Alpha (0 EEPROM)"
-                                                    : "STOCK: All camera patches restored to Panasonic stock");
-            }
+            snprintf(g_banner, sizeof(g_banner),
+                     nxt == MPRESET_DISABLE_ALL ? "ALL OFF: every volatile NR, softening and sharpening stage"
+                   : nxt == MPRESET_CLEAN_3DNR  ? "3DNR OFF: 100%% live frame via IM_3DNR_Set_Alpha (0 EEPROM)"
+                                                : "STOCK: All camera patches restored to Panasonic stock");
             g_banner_col = (nxt == MPRESET_STOCK) ? LCOL_GREEN : LCOL_YELLOW;
             break;
         }
@@ -635,20 +605,13 @@ static void adjust_selected_row(int dir)
                 lantern_settings_t s = *kern_get_settings();
                 sync_settings_from_patches(&s);
                 kern_apply_settings(&s);
-                if (off) {
-                    snprintf(g_banner, sizeof(g_banner),
-                             os_is_zh() ? "%s 開啟，已自動關閉互斥項 %s"
-                                        : "%s ON, %s OFF: can't be on together",
-                             patch_disp_name(p), patch_disp_name(off));
-                } else if (p->flags & LPATCH_FLAG_MODE) {
-                    snprintf(g_banner, sizeof(g_banner),
-                             os_is_zh() ? "%s %s：請切換一次錄製檔案格式以顯示"
-                                        : "%s %s: switch Rec File Format once to see it",
-                             patch_disp_name(p), patch_disp_choice(p, nxt));
-                } else {
-                    snprintf(g_banner, sizeof(g_banner), "%s -> %s",
-                             patch_disp_name(p), patch_disp_choice(p, nxt));
-                }
+                if (off)
+                    snprintf(g_banner, sizeof(g_banner), "%s ON, %s OFF: can't be on together", p->name, off->name);
+                else if (p->flags & LPATCH_FLAG_MODE)
+                    snprintf(g_banner, sizeof(g_banner), "%s %s: switch Rec File Format once to see it",
+                             p->name, p->choices[nxt].label);
+                else
+                    snprintf(g_banner, sizeof(g_banner), "%s -> %s", p->name, p->choices[nxt].label);
                 g_banner_col = (nxt == 0U) ? LCOL_GREEN : LCOL_YELLOW;
             } else {
                 /* rc -2: camera check failed, -3: stock words not found, modes: tables differ */
@@ -658,7 +621,7 @@ static void adjust_selected_row(int dir)
             break;
         }
         case RK_EMPTY_HINT:
-            snprintf(g_banner, sizeof(g_banner), "%s", os_tr("Nothing in this tab yet", "此分頁目前沒有項目"));
+            snprintf(g_banner, sizeof(g_banner), os_tr("Nothing in this tab yet", "此分頁目前沒有項目"));
             g_banner_col = LCOL_YELLOW;
             break;
         case RK_TDNR_SCOPE: {
@@ -666,10 +629,8 @@ static void adjust_selected_row(int dir)
             sync_settings_from_patches(&s);
             s.tdnr_all_floor ^= 1U;
             kern_apply_settings(&s);
-            snprintf(g_banner, sizeof(g_banner), "%s -> %s",
-                     os_tr("3DNR scope", "3DNR 作用範圍"),
-                     s.tdnr_all_floor ? os_tr("NR -5..+2 (all floor slots)", "NR -5..+2 (全部槽位)")
-                                      : os_tr("NR -5 only (slot 0)", "僅 NR -5 (槽位 0)"));
+            snprintf(g_banner, sizeof(g_banner), "3DNR scope -> %s",
+                     s.tdnr_all_floor ? os_tr("NR -5..+2 (all floor slots)", "NR -5..+2 (全部槽位)") : os_tr("NR -5 only (slot 0)", "僅 NR -5 (槽位 0)"));
             g_banner_col = LCOL_CYAN;
             break;
         }
@@ -678,21 +639,18 @@ static void adjust_selected_row(int dir)
             sync_settings_from_patches(&s);
             s.tdnr_keep_on_exit ^= 1U;
             kern_apply_settings(&s);
-            snprintf(g_banner, sizeof(g_banner), "%s -> %s",
-                     os_tr("When exiting OS", "離開 OS 時"),
-                     s.tdnr_keep_on_exit ? os_tr("KEEP PATCHES ACTIVE", "保留修補繼續生效")
-                                         : os_tr("RESTORE STOCK", "還原原廠數值"));
+            snprintf(g_banner, sizeof(g_banner), "When exiting OS -> %s",
+                     s.tdnr_keep_on_exit ? os_tr("KEEP PATCHES ACTIVE", "保留修補繼續生效") : os_tr("RESTORE STOCK", "還原原廠數值"));
             g_banner_col = LCOL_CYAN;
             break;
         }
         case RK_EXIT_TO_REC: {
-            /* Keep SW/DRAM patches active, arm volatile AF-ON+DISP SD reboot hook
-             * in cave 0x1_1FCF_0000 (outside 180 MiB video ring!), save config,
-             * and unload Lightbulb OS for 100% crash-free video recording! */
+            /* Keep SW/DRAM patches active, save config, and cleanly unload Lightbulb OS
+             * with ALL hooks removed (zero boot-hook persistence) for safe video recording! */
             lantern_settings_t s = *kern_get_settings();
             sync_settings_from_patches(&s);
             s.tdnr_keep_on_exit = 1U;
-            s.keep_boot_hook    = 1U;
+            s.keep_boot_hook    = 0U;
             kern_apply_settings(&s);
             (void)kern_settings_save_sd();
             kern_request_shutdown();
@@ -702,25 +660,18 @@ static void adjust_selected_row(int dir)
         case RK_SAVE_SD: {
             int rc = kern_settings_save_sd();
             if (rc == 0) {
-                if (os_is_zh())
-                    snprintf(g_banner, sizeof(g_banner), "已儲存全部 %u 項修補設定至 SD 卡",
-                             (unsigned)kern_patches_count());
-                else
-                    snprintf(g_banner, sizeof(g_banner), "Saved all %u patches to %s",
-                             (unsigned)kern_patches_count(), LANTERN_CFG_SD_PATH);
+                snprintf(g_banner, sizeof(g_banner), "Saved all %u patches to %s",
+                         (unsigned)kern_patches_count(), LANTERN_CFG_SD_PATH);
                 g_banner_col = LCOL_GREEN;
             } else {
-                snprintf(g_banner, sizeof(g_banner),
-                         os_is_zh() ? "儲存失敗 (rc=%d)" : "Save failed (rc=%d)", rc);
+                snprintf(g_banner, sizeof(g_banner), "Save failed (rc=%d)", rc);
                 g_banner_col = LCOL_RED;
             }
             break;
         }
         case RK_RESTORE_ALL: {
             kern_isp_restore_all_stock();
-            snprintf(g_banner, sizeof(g_banner), "%s",
-                     os_tr("All camera patches restored to Panasonic stock",
-                           "所有相機修補已還原為 Panasonic 原廠預設"));
+            snprintf(g_banner, sizeof(g_banner), os_tr("All camera patches restored to Panasonic stock", "所有相機修補已還原為 Panasonic 原廠預設"));
             g_banner_col = LCOL_GREEN;
             break;
         }
@@ -772,18 +723,19 @@ static bool patches_tick(void)
             case LBTN_SET:
                 adjust_selected_row(+1);
                 break;
-            case LBTN_DISP:
-                g_group = (uint8_t)((g_group + 1U) % LPATCH_GRP_COUNT);
+            case LBTN_DISP: {
+                const lantern_settings_t *s = kern_get_settings();
+                uint8_t max_g = (s && s->show_experimental) ? LPATCH_GRP_COUNT : (LPATCH_GRP_COUNT - 1U);
+                g_group = (uint8_t)((g_group + 1U) % max_g);
                 g_sel = 0;
                 g_scroll = 0;
                 rebuild_rows();
-                snprintf(g_banner, sizeof(g_banner),
-                         os_is_zh() ? "分頁：%s（共 %d 項）- 已重新讀取即時狀態"
-                                    : "Tab: %s (%d items) - live readback refreshed",
-                         group_disp_label(g_group), g_row_count);
+                snprintf(g_banner, sizeof(g_banner), "Tab: %s (%d items)",
+                         kern_patches_group_label(g_group), g_row_count);
                 g_banner_col = LCOL_CYAN;
                 g_dirty = true;
                 break;
+            }
             case LBTN_Q:
                 g_status = MOD_IDLE;
                 return false;

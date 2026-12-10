@@ -1,0 +1,19 @@
+#include <winver.h>
+1 ICON "lightbulb.ico"
+1 24 "lightbulb.manifest"
+VS_VERSION_INFO VERSIONINFO
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904E4"
+    BEGIN
+      VALUE "FileDescription", "Lightbulb Studio Virtual CinemaDNG drive"
+      VALUE "ProductName", "Lightbulb Studio"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1252
+  END
+END

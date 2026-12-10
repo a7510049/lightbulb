@@ -141,7 +141,7 @@ Result<uint32_t> MockLink::read32(uint64_t va) {
 Result<std::vector<uint8_t>> MockLink::read_bytes(uint64_t va, size_t len) {
   if (va == LOG_RING_UNCACHED) {
     std::string msg =
-        "=== Lightbulb OS v1.6.2 (MC8223-FW3.7) DEMO LOG ===\n"
+        "=== Lightbulb OS v1.8 (MC8223-FW3.7) DEMO LOG ===\n"
         "AUDIT: op66=0xaa0003e4 siteA=0x97fffcac siteB=0x97f09ebc -> PASS\n"
         "PATCH: precompiled patches registered\n";
     if (os_running_) msg += "BOOT: BG-OSAL up, RIG! mailbox ready\n";
@@ -183,7 +183,7 @@ Result<ToolOutput> MockLink::boot(bool dry_run, bool warm) {
   mem_[BTN_DIAG_BASE_UNCACHED + 0x04] = 0;
   mem_[STATUS_PAGE_UNCACHED + 8] = (uptime_ms_ += 4200);  // rig.py layout: uptime @ +8
   mem_[STATUS_PAGE_UNCACHED + 4] = 1;                      // heartbeat
-  o.out = "[DEMO] Lightbulb OS v1.6.2 BG-OSAL booted cleanly.";
+  o.out = "[DEMO] Lightbulb OS v1.8 BG-OSAL booted cleanly.";
   return o;
 }
 

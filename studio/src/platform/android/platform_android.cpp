@@ -1,11 +1,15 @@
 // Android. Files live in the app's own folder; the SD card is reached through
 // MainActivity (Storage Access Framework) and the camera through UsbManager.
 #include <jni.h>
+#include <unistd.h>
 
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <span>
 
 #include "core/card_io.h"
+#include "core/log.h"
 #include "platform/platform.h"
 #include "platform/platform_android.h"
 #include "platform/usb/usb.h"
@@ -63,6 +67,36 @@ std::string unhex_text(const std::string& s) {
   return o;
 }
 
+// "/downloads/<sub>/<name>": a write-only place in the phone's Download folder (MediaStore).
+constexpr const char* kDownloads = "/downloads/";
+bool is_downloads(const std::string& p) { return p.rfind(kDownloads, 0) == 0; }
+
+Status downloads_write(const std::string& p, std::span<const unsigned char> b) {
+  std::string rest = p.substr(std::strlen(kDownloads));
+  auto slash = rest.rfind('/');
+  std::string sub = slash == std::string::npos ? "Lightbulb" : rest.substr(0, slash);
+  std::string name = slash == std::string::npos ? rest : rest.substr(slash + 1);
+  JNIEnv* e = env();
+  if (!e) return err("not ready");
+  int fd = -1;
+  {
+    Frame f(e);
+    fd = e->CallStaticIntMethod(g_cls, method(e, "downloadsOpenFd", "(Ljava/lang/String;Ljava/lang/String;)I"),
+                                e->NewStringUTF(sub.c_str()), e->NewStringUTF(name.c_str()));
+    if (e->ExceptionCheck()) fd = -1;
+  }
+  if (fd < 0) return err("Android did not let Lightbulb save " + name + " in Downloads");
+  size_t done = 0;
+  while (done < b.size()) {
+    ssize_t n = ::write(fd, b.data() + done, b.size() - done);
+    if (n <= 0) break;
+    done += size_t(n);
+  }
+  bool ok = done == b.size() && ::fsync(fd) == 0;
+  ::close(fd);
+  return ok ? Status{} : Status(err("Writing " + name + " to Downloads failed"));
+}
+
 class SafBackend final : public CardBackend {
   // "/saf/<hex of the tree uri>/DATA/X" -> tree uri + "DATA/X"
   static std::pair<std::string, std::string> split(const std::string& p) {
@@ -85,6 +119,7 @@ class SafBackend final : public CardBackend {
   Entry stat(const std::string& p) override {
     Entry x;
     x.name = p.substr(p.rfind('/') + 1);
+    if (is_downloads(p)) return x;  // write-only
     JNIEnv* e = env();
     if (!e) return x;
     Frame f(e);
@@ -101,6 +136,7 @@ class SafBackend final : public CardBackend {
     return x;
   }
   Result<std::vector<unsigned char>> read(const std::string& p, size_t max) override {
+    if (is_downloads(p)) return err("Downloads are write-only here");
     JNIEnv* e = env();
     if (!e) return err("not ready");
     Frame f(e);
@@ -113,6 +149,7 @@ class SafBackend final : public CardBackend {
     return out;
   }
   Status write(const std::string& p, std::span<const unsigned char> b) override {
+    if (is_downloads(p)) return downloads_write(p, b);
     JNIEnv* e = env();
     if (!e) return err("not ready");
     Frame f(e);
@@ -127,9 +164,11 @@ class SafBackend final : public CardBackend {
     return s.empty() ? Status{} : Status(err("Cannot write " + rel + ": " + s));
   }
   Status remove(const std::string& p) override {
+    if (is_downloads(p)) return err("not supported in Downloads");
     return status(call_string("cardRemove", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", p));
   }
   Status rename(const std::string& p, const std::string& n) override {
+    if (is_downloads(p)) return err("not supported in Downloads");
     JNIEnv* e = env();
     if (!e) return err("not ready");
     Frame f(e);
@@ -137,6 +176,7 @@ class SafBackend final : public CardBackend {
   }
   std::vector<Entry> list(const std::string& p) override {
     std::vector<Entry> out;
+    if (is_downloads(p)) return out;
     JNIEnv* e = env();
     if (!e) return out;
     Frame f(e);
@@ -160,6 +200,7 @@ class SafBackend final : public CardBackend {
     return out;
   }
   bool space(const std::string& p, uint64_t* fr, uint64_t* total) override {
+    if (is_downloads(p)) return false;
     JNIEnv* e = env();
     if (!e) return false;
     Frame f(e);
@@ -180,6 +221,17 @@ class SafBackend final : public CardBackend {
                                        e->NewStringUTF(split(p).first.c_str()));
     if (e->ExceptionCheck()) return "SD card";
     return str(e, r);
+  }
+  int open_read_fd(const std::string& p) override {
+    if (is_downloads(p)) return -1;
+    JNIEnv* e = env();
+    if (!e) return -1;
+    Frame f(e);
+    auto [tree, rel] = split(p);
+    jint fd = e->CallStaticIntMethod(g_cls, method(e, "cardOpenFd", "(Ljava/lang/String;Ljava/lang/String;)I"),
+                                     e->NewStringUTF(tree.c_str()), e->NewStringUTF(rel.c_str()));
+    if (e->ExceptionCheck()) return -1;
+    return fd;
   }
 };
 SafBackend g_saf;
@@ -209,12 +261,21 @@ std::vector<Volume> list_candidate_volumes() {
     jobject o = e->GetObjectArrayElement(a, i);
     std::string s = str(e, o);
     e->DeleteLocalRef(o);
-    size_t t2 = s.rfind('\t'), t1 = s.rfind('\t', t2 - 1);
+    // path \t label \t read-only \t folder-only
+    std::vector<std::string> f;
+    for (size_t a = 0;;) {
+      size_t b = s.find('\t', a);
+      f.push_back(s.substr(a, b == std::string::npos ? std::string::npos : b - a));
+      if (b == std::string::npos) break;
+      a = b + 1;
+    }
+    if (f.size() < 3) continue;
     Volume v;
-    v.mount = s.substr(0, t1);
-    v.label = s.substr(t1 + 1, t2 - t1 - 1);
+    v.mount = f[0];
+    v.label = f[1];
     v.removable = true;
-    v.read_only = s[t2 + 1] == '1';
+    v.read_only = f[2] == "1";
+    v.folder_only = f.size() > 3 && f[3] == "1";
     out.push_back(v);
   }
   return out;
@@ -227,6 +288,30 @@ bool android_needs_card_permission() {
   return !e->ExceptionCheck() && r == 2;
 }
 void android_ask_card_permission() { call_void("askAllFiles"); }
+std::string android_unreadable_volume() {
+  JNIEnv* e = env();
+  if (!e) return {};
+  Frame f(e);
+  auto r = e->CallStaticObjectMethod(g_cls, method(e, "unreadableVolume", "()Ljava/lang/String;"));
+  if (e->ExceptionCheck()) return {};
+  return str(e, r);
+}
+std::string android_last_download() {
+  JNIEnv* e = env();
+  if (!e) return {};
+  Frame f(e);
+  auto r = e->CallStaticObjectMethod(g_cls, method(e, "lastDownload", "()Ljava/lang/String;"));
+  if (e->ExceptionCheck()) return {};
+  return str(e, r);
+}
+int android_open_content_fd(const std::string& uri) {
+  JNIEnv* e = env();
+  if (!e) return -1;
+  Frame f(e);
+  jint fd = e->CallStaticIntMethod(g_cls, method(e, "openContentFd", "(Ljava/lang/String;)I"),
+                                   e->NewStringUTF(uri.c_str()));
+  return e->ExceptionCheck() ? -1 : fd;
+}
 Status eject_volume(const Volume&) { call_void("openStorageSettings"); return {}; }
 bool can_eject() { return false; }
 fs::path config_dir() { return app_dir(); }
@@ -280,6 +365,9 @@ int android_usb_open() {
 void android_usb_close() { call_void("usbClose"); }
 void android_usb_ask_again() { call_void("usbAskAgain"); }
 
+void try_mount_unmounted_cards(const std::string&, bool) {}
+int stale_card_driver(const std::string&, double) { return 0; }
+
 }  // namespace lb::platform
 
 extern "C" JNIEXPORT void JNICALL Java_org_s5iiunlock_lightbulb_MainActivity_nativeInit(JNIEnv* e, jclass cls) {
@@ -296,4 +384,12 @@ extern "C" JNIEXPORT void JNICALL Java_org_s5iiunlock_lightbulb_MainActivity_nat
     lb::platform::g_pick = nullptr;
   }
   if (fn) fn("/saf/" + lb::platform::hex_text(lb::platform::str(e, uri)));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_s5iiunlock_lightbulb_MainActivity_nativeLog(JNIEnv* e, jclass, jint level, jstring msg) {
+  std::string s = lb::platform::str(e, msg);
+  if (s.empty()) return;
+  if (level >= 2) lb::log_error(s);
+  else if (level == 1) lb::log_warn(s);
+  else lb::log_info(s);
 }

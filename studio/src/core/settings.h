@@ -29,13 +29,23 @@ struct Settings {
   std::string last_sd;
   std::vector<std::string> modes;              // remembered recording modes
   std::map<std::string, int> patch_selection;  // remembered patch picks
-  float accent_kelvin = 2400.f;                // accent color, as a light temperature
+  float accent_kelvin = 6500.f;                // accent color, as a light temperature (6500 K = monochrome white)
   bool auto_update = true;                     // ask GitHub for new versions
   float ui_scale = 0.f;                        // 0 => follow the display
+  bool raw_export_audio = true;                // write <STEM>.wav next to exported DNGs
+  bool raw_export_fill_gaps = true;            // repeat previous frame over dropped-frame gaps
+  int raw_export_dng_bits = 12;                // 16, 12, 10 (LJ92) or 8 (LOG codes + table)
+  int raw_export_iso = 0;                      // ISO as shot for the DNGs (EXIF); 0 = not written
+  int raw_export_antialias = 0;                // s5rv_antialias: 0 off, 1 light, 2 strong
+  std::string raw_export_folder = "{clip}_CinemaDNG";  // export folder name; {clip} = clip name
+  bool raw_export_dng_lj92 = true;             // Lossless JPEG (LJ92, Blackmagic CinemaDNG)
+  bool raw_deband = true;                      // smooth LOG7/LOG6 steps in preview and export
+  bool show_stability_testing = false;         // opt-in Stability testing tab (off by default)
+
 #ifdef _WIN32
-  std::string language = "zh-TW";              // UI language ("zh-TW" or "en")
+  std::string language = "zh-TW";
 #else
-  std::string language = "en";                 // UI language ("zh-TW" or "en")
+  std::string language = "en";
 #endif
 
   std::filesystem::path bulb_path() const;

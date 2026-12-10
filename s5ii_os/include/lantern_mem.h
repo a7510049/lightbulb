@@ -15,7 +15,7 @@
  * ============================================================================ */
 
 #define LANTERN_FW_ID_STR            "MC8223-FW3.7"
-#define LANTERN_VERSION_STR          "Lightbulb OS v1.6.2"
+#define LANTERN_VERSION_STR          "Lightbulb OS v1.8"
 #ifndef LANTERN_BUILD_SHA
 #define LANTERN_BUILD_SHA            "mc8223-fw37-v13p0"
 #endif
@@ -75,8 +75,13 @@
 #define LANTERN_DISP_BACKBUF_BASE    0x1C8C50000UL  /* 1 MiB offscreen CLUT8 shadow + prev_fb */
 #define LANTERN_DISP_BACKBUF_SIZE    0x00100000UL   /* ends 0x1_C8D5_0000 (+64 KiB guard) */
 
-#define LANTERN_FRAME_POOL_BASE      0x1C8D60000UL  /* 36 MiB bounded passive Frame Probe pool */
-#define LANTERN_FRAME_POOL_SIZE      0x02400000UL   /* ends 0x1_CB16_0000 (well inside 0x1_CDBE_0000) */
+#define LANTERN_FRAME_POOL_BASE      0x1C8D60000UL  /* 76 MiB DMA-safe RAW capture ring + 4 MiB async SD staging */
+#define LANTERN_FRAME_POOL_SIZE      0x04C00000UL   /* ends 0x1_CD96_0000 (2.5 MiB margin inside 0x1_CDBE_0000) */
+
+/* Private GR0 scanout buffer for the "own display" experiment (Display Probe): one stock-sized
+ * Port-2 buffer in the margin after the frame pool, which the firmware never knows about. */
+#define LANTERN_DISP_OWN_BASE        0x1CD960000UL
+#define LANTERN_DISP_OWN_SIZE        0x00130000UL   /* = S5II_PORT2_BUF_STRIDE, ends 0x1_CDA9_0000 */
 
 /* Compile-time layout disjointness and bounds assertions */
 _Static_assert(LANTERN_WAD_BASE >= LANTERN_RING_START, "WAD below video ring");
@@ -94,6 +99,8 @@ _Static_assert(LANTERN_CMD_CACHED + LANTERN_CMD_SIZE <= LANTERN_IPC_CACHED, "cmd
 _Static_assert(LANTERN_IPC_CACHED + LANTERN_IPC_SIZE <= LANTERN_DISP_BACKBUF_BASE, "ipc overlaps disp backbuf");
 _Static_assert(LANTERN_DISP_BACKBUF_BASE + LANTERN_DISP_BACKBUF_SIZE <= LANTERN_FRAME_POOL_BASE, "backbuf overlaps frame pool");
 _Static_assert(LANTERN_FRAME_POOL_BASE + LANTERN_FRAME_POOL_SIZE <= LANTERN_RING_END, "frame pool exceeds video ring");
+_Static_assert(LANTERN_FRAME_POOL_BASE + LANTERN_FRAME_POOL_SIZE <= LANTERN_DISP_OWN_BASE, "frame pool overlaps own GR0 buffer");
+_Static_assert(LANTERN_DISP_OWN_BASE + LANTERN_DISP_OWN_SIZE <= LANTERN_RING_END, "own GR0 buffer exceeds video ring");
 
 /* ============================================================================
  * Proven Hardware Addresses (MC8223 FW 3.7 — strictly verified)
@@ -120,6 +127,26 @@ _Static_assert(LANTERN_FRAME_POOL_BASE + LANTERN_FRAME_POOL_SIZE <= LANTERN_RING
 #define S5II_DISP_MASK_GR1           0x00000010U
 #define S5II_DISP_MASK_GR2           0x00000020U
 #define S5II_DISP_MASK_HUD_OVERLAY   (S5II_DISP_MASK_GR1 | S5II_DISP_MASK_GR2)
+
+/* Panasonic's per-display layer vote table (FW 3.7, research 2026-12-07).
+ * set_mask (above) has a single caller, 0x11CE2F270, and that is reached only
+ * through the vote setter 0x11CE2F6C0(disp, slot, vote, cb) (167 call sites):
+ * it stores votes[disp*20 + slot] = vote, ANDs the 20 slots and calls set_mask
+ * when the result changes. A layer is shown only if every slot allows it.
+ * Vote bit 3 -> mask 0x10 (GR1), bit 2 -> 0x20 (GR2), bit 0 -> 0x04 (GR0, the
+ * Port-2 OSD Lightbulb draws in). Slot 19 is never named by FW 3.7 code, so a
+ * vote there keeps GR1/GR2 off through every later Panasonic layer change
+ * instead of re-hiding after each one. Display index == DISP pipe (0..3). */
+#define S5II_DISP_LAYER_VOTE_VA      0x11CE2F6C0UL
+#define S5II_DISP_LAYER_VOTE_SIG0    0xA9BD53F3U   /* stp x19, x20, [sp, #-0x30]! */
+#define S5II_DISP_LAYER_VOTE_SIG3    0x12001C55U   /* and w21, w2, #0xff */
+#define S5II_DISP_LAYER_VOTE_TBL_LIT 0x11CE2F688UL /* literal holding the table address */
+#define S5II_DISP_LAYER_VOTES_VA     0x115CF2870UL /* 4 displays x 20 slots, u8 */
+#define S5II_DISP_LAYER_DISPLAYS     4U
+#define S5II_DISP_LAYER_SLOTS        20U
+#define S5II_DISP_LAYER_VOTE_SLOT    19U
+#define S5II_DISP_VOTE_ALLOW_ALL     0xFFU
+#define S5II_DISP_VOTE_HIDE_GR1_GR2  0xF3U
 
 /* Proven MC8223 FW 3.7 body/FW identity & live ISP/IMX410 anchors (B18-B22) */
 #define S5II_MODEL_VA                0x10F93601CUL
@@ -249,6 +276,27 @@ _Static_assert(LANTERN_FRAME_POOL_BASE + LANTERN_FRAME_POOL_SIZE <= LANTERN_RING
 #define S5II_TSK4302_SITE_B_VA       0x11D0ABB80UL
 #define S5II_TSK4302_SITE_B_STOCK    0x97F09EBCU
 #define S5II_CAVE_TRAMP_IN_VA        0x11FCF0270UL
+#define S5II_CAVE_TRAMP_DISP_VA      0x11FCF0230UL /* 16 B the Stage-1 loader never touches; must be zero */
+
+/* Display commit path (FW 3.7, from the runtime dump). Both functions return early for
+ * pipe > 3 or a plane other than 4 (GR0) / 8 (GR1), copy the request into the per-pipe shadow
+ * (0x30 B: +0 plane, +8 buffer address, ...) and, when the pipe is idle, commit it. Only these
+ * four call sites reach them; the hook sends the calls through one cave stub. */
+#define S5II_DISP_SET_DESC_VA        0x11DA40A70UL /* (pipe, plane, desc*): desc+0 = buffer address */
+#define S5II_DISP_SET_DESC_W0        0xF100005FU   /* cmp x2, #0 */
+#define S5II_DISP_SET_ADDR_VA        0x11DA40BC0UL /* (pipe, plane, address) */
+#define S5II_DISP_SET_ADDR_W0        0x71000C1FU   /* cmp w0, #3 */
+#define S5II_DISP_SITE_DESC_A_VA     0x11DA3B7D0UL /* deferred-request apply */
+#define S5II_DISP_SITE_DESC_A_STOCK  0x940014A8U
+#define S5II_DISP_SITE_DESC_B_VA     0x11DA4E950UL /* display task command dispatch */
+#define S5II_DISP_SITE_DESC_B_STOCK  0x97FFC848U
+#define S5II_DISP_SITE_ADDR_A_VA     0x11DA3B7B4UL
+#define S5II_DISP_SITE_ADDR_A_STOCK  0x94001503U
+#define S5II_DISP_SITE_ADDR_B_VA     0x11DA4E964UL
+#define S5II_DISP_SITE_ADDR_B_STOCK  0x97FFC897U
+#define S5II_DISP_SHADOW_VA          0x117CE1F30UL /* 0x30 B per pipe */
+#define S5II_DISP_COMMITTED_VA       0x117CE1D30UL /* 0x28 B per pipe */
+#define S5II_DISP_GR0_ADDR_REG(p)    (0x16482440UL + (uintptr_t)(p) * 0x4000UL)
 
 /* RTOS DFS API (OSAL tasks only! x3 is uint32_t *actual_bytes_out) */
 #define S5II_DFS_VOL_TBL             0x115D48A38UL
@@ -279,6 +327,13 @@ _Static_assert(LANTERN_FRAME_POOL_BASE + LANTERN_FRAME_POOL_SIZE <= LANTERN_RING
 #define S5II_AUD_MGR_CB0_VA          0x117D02E28UL
 #define S5II_AUD_CH0_STATE_VA        0x10FA6F808UL
 
+/* Panasonic OSAL Audio Recording API (verified FW 3.7 disassembly) */
+#define S5II_AUD_REC_INIT_VA         0x11CE18200UL  /* AVIO_AUDIO_Rec_Init(fs, bits, fil, fade) */
+#define S5II_AUD_REC_START_VA        0x11CE18300UL  /* AVIO_AUDIO_Rec_Start(base, buf, page, cb, fil) */
+#define S5II_AUD_REC_STOP_VA         0x11CE18390UL  /* AVIO_AUDIO_Rec_Stop(fil) */
+#define S5II_AUD_REC_CB_VA           0x117D02EB8UL  /* Manager Rec DMA cb slot (0 when idle) */
+#define S5II_AUD_AIF_FLAGS_VA        0x10FAABDD0UL  /* AIF state flags (0x40001 ready, 0x20000 active) */
+
 /* Cirrus CS47L35 RO register read API */
 #define S5II_CRUS_BUS_LOCK_VA        0x11D16A3B0UL
 #define S5II_CRUS_REG_READ_VA        0x11D16A600UL
@@ -291,10 +346,21 @@ _Static_assert(LANTERN_FRAME_POOL_BASE + LANTERN_FRAME_POOL_SIZE <= LANTERN_RING
 #define S5II_GPIO_PMC_PORTS          8
 
 #define S5II_IMPRO_SENTOP_BASE       0x16000000UL
-#define S5II_IMPRO_P2M0_BASE         0x16006800UL  /* FW 3.7 P2M[0]; 0x16004000 is not P2M */
-#define S5II_IMPRO_PWCH0_BASE        0x16007000UL  /* FW 3.7 PWCH[0]; 0x16005800 is OBT0 */
-#define S5II_IMPRO_PWCH1_BASE        0x16007100UL  /* PWCH ch1 = ch0 + 0x100 */
-#define S5II_IMPRO_SROTOP_BASE       0x16800000UL
+#define S5II_IMPRO_P2M0_BASE         0x16006800UL  /* FW 3.7 SEN.P2M[0..7], stride 0x100 */
+#define S5II_IMPRO_PWCH0_BASE        0x16007000UL  /* FW 3.7 SEN.PWCH[0..7], stride 0x100 */
+#define S5II_IMPRO_PWCH1_BASE        0x16007100UL  /* SEN.PWCH[1] = PWCH0 + 0x100 */
+#define S5II_IMPRO_SROTOP_BASE       0x16100000UL  /* FW 3.7 SRO[0..2].SROTOP (verified dump_SRO_SROTOP) */
+#define S5II_IMPRO_SRO_STRIDE        0x00008000UL
+#define S5II_IMPRO_SRO0_P2M0_BASE    0x16103C00UL  /* FW 3.7 SRO[u].P2M[0..1], +u*0x8000 +ch*0x100 */
+#define S5II_IMPRO_SRO0_PWCH0_BASE   0x16103E00UL  /* FW 3.7 SRO[u].PWCH[0..1], +u*0x8000 +ch*0x100 */
+#define S5II_IMPRO_B2BTOP_BASE       0x16200000UL  /* FW 3.7 B2B[0..2].B2BTOP, +u*0x8000 */
+#define S5II_IMPRO_B2B_STRIDE        0x00008000UL
+#define S5II_IMPRO_B2B0_P2M0_BASE    0x16202500UL  /* FW 3.7 B2B[u].P2M[0..1], +u*0x8000 +ch*0x100 */
+#define S5II_IMPRO_B2B0_PWCH0_BASE   0x16202A00UL  /* FW 3.7 B2B[u].PWCH[0..1], +u*0x8000 +ch*0x100 */
+#define S5II_B2R_PIPE0_MMIO          0x16220A90UL  /* 64-bit B2R Pipe-0 DDR input addr */
+#define S5II_B2R_PIPE1_MMIO          0x16221A90UL  /* 64-bit B2R Pipe-1 DDR input addr */
+#define S5II_B2R_PIPE0_BSS           0x117D18BC0UL /* B2R Pipe-0 .bss shadow */
+#define S5II_B2R_PIPE1_BSS           0x117D18C18UL /* B2R Pipe-1 .bss shadow */
 
 /* ============================================================================
  * param0 Boot Control Bits (passed via cave 0x4_1FCF_0200)

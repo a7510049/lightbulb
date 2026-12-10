@@ -13,6 +13,7 @@
 
 typedef struct { uint32_t addr_lo; uint32_t stock; uint8_t kind; } kmode_cell_t;
 typedef struct { uint32_t val; uint16_t cell; } kmode_op_t;
+typedef struct { uint32_t word; uint16_t off; uint8_t table; } kmode_swap_t;  /* MOV list row -> word */
 typedef struct {
     char     id[24];
     char     name[32];
@@ -21,6 +22,8 @@ typedef struct {
     uint16_t qid_start;
     uint8_t  rows[KMODES_TABLES];
     uint8_t  tested;
+    uint16_t swap_start;
+    uint8_t  swap_count;  /* k_mode_swaps rows written after the list is copied */
 } kmode_t;
 
 uint32_t       kern_modes_count(void);

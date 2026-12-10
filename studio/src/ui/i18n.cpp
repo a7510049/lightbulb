@@ -1,5 +1,6 @@
 #include "ui/i18n.h"
 
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -8,9 +9,9 @@ namespace lb::ui {
 namespace {
 
 #ifdef _WIN32
-Lang g_lang = Lang::ZhTw;
+std::atomic<Lang> g_lang{Lang::ZhTw};
 #else
-Lang g_lang = Lang::En;
+std::atomic<Lang> g_lang{Lang::En};
 #endif
 
 struct PatchZh {
@@ -128,21 +129,37 @@ const std::unordered_map<std::string, PatchZh>& patch_zh_table() {
 
 const std::unordered_map<std::string, ModeZh>& mode_zh_table() {
   static const std::unordered_map<std::string, ModeZh> kTable = {
+      {"6k_xpan240_48p",
+       {"6K XPan 2.40:1 裁切，48p",
+        "已於 48p 實測 3840×1600 與 4096×1728。錄製畫面的比例為 2.40:1，使用約 93% 的感光元件寬度。",
+        "啟用時可能影響原本的 4K／C4K 錄影。MOV 選單會以此模式取代共用項目的 4:2:2 項目，該項目曾錄得綠色畫面。"}},
+      {"6k_xpan83_48p",
+       {"全寬 6K XPan 8:3，48p",
+        "已於 48p 實測 3840×1440 與 4096×1536。使用感光元件的完整寬度，錄製比例為 8:3。",
+        "啟用時可能影響原本的 4K／C4K 錄影。MOV 選單會以此模式取代共用項目的 4:2:2 項目，該項目曾錄得綠色畫面。"}},
+      {"6k_xpan240_60p",
+       {"6K XPan 2.40:1 裁切，50/60p",
+        "以約 93% 的感光元件寬度錄製 3840×1600。50/60p 尚未實測。舊版 59.94p 模式曾在數秒後停止，建議先試 50p。",
+        "啟用時可能影響原本的 4K 錄影。MOV 選單會以此模式取代共用項目的 4:2:2 項目，該項目曾錄得綠色畫面。"}},
+      {"6k_xpan83_60p",
+       {"全寬 6K XPan 8:3，50/60p",
+        "以感光元件的完整寬度錄製 3840×1440。50/60p 尚未實測。舊版 59.94p 模式曾在數秒後停止，建議先試 50p。",
+        "啟用時可能影響原本的 4K 錄影。MOV 選單會以此模式取代共用項目的 4:2:2 項目，該項目曾錄得綠色畫面。"}},
+      {"3k_scope_hfr_3p",
+       {"3K CinemaScope 三條編碼管線，100/120p",
+        "119.88p 已實測，可錄製完整 2880×1152，約 150 Mbps。與原廠 4K 60p 一樣使用三條編碼管線。電腦播放需啟用硬體解碼。100p 尚未實測。",
+        "啟用時可能影響原本的 Full HD 錄影。MOV 選單會以此模式取代共用項目的 4:2:2 項目，該項目曾錄得綠色畫面。"}},
       {"full_height_48p",
        {"全高度 4:3",
         "已於 48p 實測：完整感光元件高度 4:3。畫面中央仍有 8 像素寬的條紋（x=1280 至 1287），會重複右側 32 像素處的影像，右半部並向右偏移 8 像素。",
         "與 3.3K 共用尺寸代碼：開啟此模式時，原本的 3.3K 4:3 錄影可能會失敗。"}},
-      {"6k_xpan_60p",
-       {"6K XPan，50/60p",
-        "59.94p 錄影數秒後相機會要求重新開關機，可能是每秒像素吞吐量過高（6064x2360 @ 59.94p 約比原廠 6K 30p 高 17%）。50p 低於該門檻但尚未實測。",
-        "與 4K 共用尺寸代碼：開啟此模式時，原本的 4K 錄影可能會失敗。"}},
       {"3k_og_60p",
        {"3K Open Gate，50/60p",
-        "已於 59.94p 實測：乾淨的全感光元件 3:2。即時預覽畫面看起來會被拉伸，實際錄製影片比例正常。",
+        "已於 59.94p 實測：使用完整感光元件的 3:2 畫面，已校正即時預覽與錄製檔案的長寬比。",
         "與 4K 共用尺寸代碼：開啟此模式時，原本的 4K 錄影可能會失敗。"}},
       {"3k_og_48p",
        {"3K Open Gate，48p",
-        "已於 48p 實測：乾淨的全感光元件 3:2。即時預覽畫面看起來會被拉伸，實際錄製影片比例正常。",
+        "已於 48p 實測：使用完整感光元件的 3:2 畫面，已校正即時預覽與錄製檔案的長寬比。",
         "與 4K 共用尺寸代碼：開啟此模式時，原本的 4K 錄影可能會失敗。"}},
       {"ff_12bit_48p",
        {"全片幅 4K，48p (12-bit 感光元件)",
@@ -150,16 +167,12 @@ const std::unordered_map<std::string, ModeZh>& mode_zh_table() {
         ""}},
       {"2k_og_120p",
        {"2K Open Gate，100/120p",
-        "已於 119.88p 實測。即時預覽畫面看起來會被拉伸，實際錄製影片比例正常。100p 已補齊感光元件時序但尚未實測。",
+        "已於 119.88p 實測。已校正即時預覽與錄製檔案的長寬比。100p 已補齊感光元件時序但尚未實測。",
         "與 Full HD 共用尺寸代碼：開啟此模式時，原本的 Full HD 錄影可能會失敗。"}},
       {"sensor_xpan_48p",
        {"XPan 感光元件基準測試，48p",
         "僅更改感光元件讀出模式，供對照比較用。",
         ""}},
-      {"6k_xpan_48p",
-       {"6K XPan，48p",
-        "",
-        "與 4K / C4K 共用尺寸代碼：開啟此模式時，原本的 4K / C4K 錄影可能會失敗。"}},
       {"6k_xpan_24p",
        {"6K XPan，24p",
         "原本缺少的 24p 感光元件時序現已補上。",
@@ -170,7 +183,7 @@ const std::unordered_map<std::string, ModeZh>& mode_zh_table() {
         "與 6K Open Gate 共用尺寸代碼：開啟此模式時，原本的 6K Open Gate 錄影可能會失敗。"}},
       {"3k_scope_hfr",
        {"3K CinemaScope，100/120p",
-        "先前測試在 2 秒後會黑畫面，現已改用原廠 100/120p 感光元件模式，尚未重新實測。",
+        "119.88p 已實測，錄製完整 2880×1152，約 150 Mbps。相機端可順暢播放。電腦播放需啟用硬體解碼。100p 尚未實測。",
         "與 Full HD 共用尺寸代碼：開啟此模式時，原本的 Full HD 錄影可能會失敗。"}},
       {"3k_ultra_hfr",
        {"3K UltraScope，100/120p",
@@ -240,9 +253,9 @@ const std::unordered_map<std::string, ModeZh>& mode_zh_table() {
 
 }  // namespace
 
-Lang current_lang() { return g_lang; }
-void set_lang(Lang l) { g_lang = l; }
-bool is_zh() { return g_lang == Lang::ZhTw; }
+Lang current_lang() { return g_lang.load(std::memory_order_relaxed); }
+void set_lang(Lang l) { g_lang.store(l, std::memory_order_relaxed); }
+bool is_zh() { return current_lang() == Lang::ZhTw; }
 
 Lang lang_from_code(const std::string& code) {
   if (code == "zh-TW" || code == "zh_TW" || code == "zh" || code == "zh-Hant") return Lang::ZhTw;

@@ -1,0 +1,86 @@
+# Pushing to the `nightly` branch (or running manually) builds, tests and publishes a
+# prerelease containing both Lightbulb OS (BULB.TXT) and Lightbulb Studio (Linux, Windows, Android):
+#   nightly-1.6.2.N  (picked up automatically by nightly Studio builds for BULB.TXT updates)
+name: Nightly
+on:
+  push: { branches: [nightly] }
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Compute nightly version
+    runs-on: ubuntu-24.04
+    outputs:
+      n: ${{ steps.v.outputs.n }}
+      os: ${{ steps.v.outputs.os }}
+      studio: ${{ steps.v.outputs.studio }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        run: |
+          n="${{ github.run_number }}"
+          out="$(scripts/nightly_version.sh "$n")"
+          echo "$out"
+          studio=$(printf %s "$out" | sed -n 's/^Lightbulb Studio \([0-9.]*\), .*/\1/p')
+          os=$(printf %s "$out" | sed -n 's/.*, Lightbulb OS \([0-9.]*\)$/\1/p')
+          [ -n "$studio" ] && [ -n "$os" ]
+          {
+            echo "n=$n"
+            echo "os=$os"
+            echo "studio=$studio"
+            echo "tag=nightly-$os"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      release: true
+      nightly: ${{ needs.version.outputs.n }}
+    secrets: inherit
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - run: cd files && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          OS_VER: ${{ needs.version.outputs.os }}
+          STUDIO_VER: ${{ needs.version.outputs.studio }}
+        run: |
+          notes=$(cat <<EOF
+          Nightly prerelease from \`nightly\` (\`${GITHUB_SHA::7}\`). **Not for recordings that matter.**
+
+          - **Lightbulb OS:** \`v${OS_VER}\` (\`BULB.TXT\`)
+          - **Lightbulb Studio:** \`${STUDIO_VER}\` (Linux, Windows, Android — downloads nightly \`BULB.TXT\` builds automatically, and still offers newer stable Studio releases)
+          EOF
+          )
+          gh release create "$TAG" files/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --latest=false \
+            --title "Nightly ${OS_VER} (Studio ${STUDIO_VER})" \
+            --notes "$notes"
+      - name: Keep only the 5 newest nightly prereleases
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          old=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isPrerelease \
+            -q '[.[] | select(.isPrerelease and (.tagName | startswith("nightly-")))] | .[5:] | .[].tagName')
+          for t in $old; do
+            echo "Pruning old nightly $t"
+            gh release delete "$t" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          done

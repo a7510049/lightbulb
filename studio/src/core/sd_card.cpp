@@ -23,7 +23,9 @@ namespace fs = std::filesystem;
 static CardBackend* g_backend = nullptr;
 void set_card_backend(CardBackend* b) { g_backend = b; }
 CardBackend* card_backend(const fs::path& p) {
-  return g_backend && p.generic_string().rfind("/saf/", 0) == 0 ? g_backend : nullptr;
+  if (!g_backend) return nullptr;
+  const std::string s = p.generic_string();
+  return s.rfind("/saf/", 0) == 0 || s.rfind("/downloads/", 0) == 0 ? g_backend : nullptr;
 }
 
 std::string human_bytes(uint64_t b) {
@@ -127,6 +129,20 @@ SdCard inspect_card(const platform::Volume& v, bool reuse_hashes) {
         }
     }
     c.looks_like_camera_card = c.has_dcim || c.has_bulb || c.has_data;
+    if (!c.looks_like_camera_card) {
+      // If Android OEM blocked root selection and the user picked DATA directly, still recognize it.
+      for (const auto& ent : b->list(v.mount.generic_string())) {
+        if (ent.dir) continue;
+        std::string up = ent.name;
+        for (auto& ch : up) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+        if (up == "BULBCFG.TXT" || up == "SDBENCH.TXT" ||
+            (up.rfind("RAW", 0) == 0 && up.size() >= 8 && up.substr(up.size() - 4) == ".BIN")) {
+          c.has_data = true;
+          c.looks_like_camera_card = true;
+          break;
+        }
+      }
+    }
     (void)b->space(v.mount.generic_string(), &c.free_bytes, &c.total_bytes);
     return c;
   }
@@ -171,6 +187,26 @@ std::set<std::string> g_prev_mounts;
 
 }  // namespace
 
+// Android: "/saf/<hex of content://.../tree/<id>>" -> the tree's document id, e.g. "1A2B-3C4D:DATA"
+// (a folder of the card) or "1A2B-3C4D:" (its top folder). Empty for other paths.
+static std::string saf_tree_doc_id(const fs::path& p) {
+  std::string s = p.generic_string();
+  if (s.rfind("/saf/", 0) != 0) return {};
+  auto hexv = [](char c) { return c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0'; };
+  std::string hex = s.substr(5, s.find('/', 5) == std::string::npos ? std::string::npos : s.find('/', 5) - 5);
+  std::string uri;
+  for (size_t i = 0; i + 1 < hex.size(); i += 2) uri += char(hexv(hex[i]) << 4 | hexv(hex[i + 1]));
+  auto t = uri.find("/tree/");
+  if (t == std::string::npos) return {};
+  std::string enc = uri.substr(t + 6, uri.find('/', t + 6) == std::string::npos ? std::string::npos : uri.find('/', t + 6) - t - 6);
+  std::string id;
+  for (size_t i = 0; i < enc.size(); ++i) {
+    if (enc[i] == '%' && i + 2 < enc.size()) { id += char(hexv(enc[i + 1]) << 4 | hexv(enc[i + 2])); i += 2; }
+    else id += enc[i];
+  }
+  return id;
+}
+
 std::vector<SdCard> scan_cards(const std::vector<fs::path>& manual_paths, bool reuse_hashes) {
   std::vector<SdCard> out;
   std::set<std::string> seen;
@@ -185,8 +221,10 @@ std::vector<SdCard> scan_cards(const std::vector<fs::path>& manual_paths, bool r
     auto* b = card_backend(v.mount);
     if (!b) {
       if (!fs::is_directory(v.mount, ec) || ec) return;
+#ifndef __ANDROID__
       (void)fs::space(v.mount, ec);
       if (ec) return;  // unmounted or unresponsive mountpoint
+#endif
     }
     auto canon = b ? v.mount.string() : fs::weakly_canonical(v.mount, ec).string();
     if (!seen.insert(canon).second) return;
@@ -201,9 +239,17 @@ std::vector<SdCard> scan_cards(const std::vector<fs::path>& manual_paths, bool r
   for (auto& p : manual_paths) {
     std::error_code ec;
     auto* b = card_backend(p);
-    if (b ? !b->stat(p.generic_string()).dir : (!fs::is_directory(p, ec) || is_stale_mountpoint_dir(p))) continue;
+    if (b ? (!b->stat(p.generic_string()).dir && b->list(p.generic_string()).empty())
+          : (!fs::is_directory(p, ec) || is_stale_mountpoint_dir(p))) continue;
     platform::Volume v;
     v.mount = p;
+    if (std::string id = saf_tree_doc_id(p); !id.empty()) {
+      auto colon = id.find(':');
+      std::string uuid = id.substr(0, colon);
+      // the whole card is open already (all files access): this folder of it is not a second card
+      if (seen.count("/storage/" + uuid)) continue;
+      v.folder_only = colon != std::string::npos && colon + 1 < id.size();
+    }
     v.label = b ? b->label(p.generic_string()) : p.filename().string();
     add(v, true);
   }
@@ -346,6 +392,15 @@ Status replace_with_verified(const fs::path& dst, std::span<const unsigned char>
                              fs::path* backup_out) {
   if (auto* b = card_backend(dst)) return backend_replace(*b, dst, bytes, sha, backup_name, progress, replaced, backup_out);
   const fs::path dir = dst.parent_path();
+  // A card driver left over from before the card was pulled could write its old copy of the
+  // folders over this write (and everything else on the card).
+  for (const auto& v : platform::list_candidate_volumes()) {
+    const std::string m = v.mount.generic_string();
+    if (v.stale_driver_pid && !m.empty() && dst.generic_string().rfind(m, 0) == 0)
+      return err("Not writing to " + v.label + ": a card driver from before the card was pulled out is still "
+                 "running (process " + std::to_string(v.stale_driver_pid) + ") and could damage the card. "
+                 "End it (sudo kill " + std::to_string(v.stale_driver_pid) + ") or restart the computer, then try again.");
+  }
   const fs::path tmp = dir / (dst.stem().string() + ".NEW");
   std::error_code ec;
 
@@ -395,8 +450,14 @@ Status replace_with_verified(const fs::path& dst, std::span<const unsigned char>
   (void)platform::sync_dir(dir);
 
   // 5. Final check of the file the camera will actually read.
-  if (progress) progress("Final check", 0.94f);
-  return verify_on_card(dst, sha, bytes.size());
+  if (progress) progress("Final check", 0.92f);
+  if (auto s = verify_on_card(dst, sha, bytes.size()); !s) return s;
+
+  // 6. Everything onto the card: the rename and the backup are folder and allocation changes
+  //    that a FUSE card driver can still hold in memory after the files' own fsync.
+  if (progress) progress("Flushing to the card", 0.97f);
+  (void)platform::sync_file(dst);
+  return platform::sync_volume(dir);
 }
 
 }  // namespace
@@ -440,10 +501,15 @@ std::vector<LogFile> list_sd_logs(const fs::path& sd_root) {
     return ext == ".TXT" || ext == ".LOG" || ext == ".JSON" || ext == ".CSV";
   };
   if (auto* b = card_backend(sd_root)) {
-    auto files = b->list(data.generic_string());
+    fs::path dir = data;
+    auto files = b->list(dir.generic_string());
+    if (files.empty()) {
+      dir = sd_root;
+      files = b->list(dir.generic_string());
+    }
     std::sort(files.begin(), files.end(), [](auto& x, auto& y) { return x.mtime_ms > y.mtime_ms; });
     for (auto& e : files)
-      if (!e.dir && is_log(fs::path(e.name).extension().string())) out.push_back({data / e.name, e.name, e.size, time_text(e.mtime_ms)});
+      if (!e.dir && is_log(fs::path(e.name).extension().string())) out.push_back({dir / e.name, e.name, e.size, time_text(e.mtime_ms)});
     return out;
   }
   if (!fs::is_directory(data, ec)) return out;

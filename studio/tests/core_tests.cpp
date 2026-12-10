@@ -1,8 +1,10 @@
 // Core tests: no hardware, no UI. Run with ctest or ./lb_core_tests.
+#include <random>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -20,6 +22,10 @@
 #include "core/mock_transport.h"
 #include "core/native_boot.h"
 #include "core/native_usb_link.h"
+#include "core/lj92.h"
+#include "core/raw_dng.h"
+#include "core/virtual_dng.h"
+#include "s5raw2_codec.h"
 #include "core/shutdown.h"
 #include "core/s5_protocol.h"
 #include "fake_s5_camera.h"
@@ -27,7 +33,13 @@
 #include "core/sha256.h"
 #include "core/updates.h"
 #include "core/settings.h"
+#include "core/test_harness.h"
 #include "platform/platform.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "lb_assets.h"
 #include "nlohmann/json.hpp"
 
@@ -99,10 +111,12 @@ static void test_guardrails() {
   CHECK(addr_allowed(OpKind::Dram16, 0x11F200680));
   CHECK(!addr_allowed(OpKind::Dram32, 0x11DD08856));  // misaligned
   // B25 code sites: exactly these words, not their neighbours.
-  for (uint64_t a : {0x11DABF28Cull, 0x11DABFA9Cull, 0x11DAC02B8ull, 0x11DAC148Cull, 0x11D217654ull})
+  for (uint64_t a : {0x11DABF28Cull, 0x11DABFA9Cull, 0x11DAC02B8ull, 0x11DAC148Cull, 0x11D217654ull,
+                     0x11D2AC41Cull, 0x11D2AC424ull, 0x11D325444ull, 0x11D363BB4ull})
     CHECK(addr_allowed(OpKind::Code32, a));
   CHECK(!addr_allowed(OpKind::Code32, 0x11D217650) && !addr_allowed(OpKind::Code32, 0x11D217658));
   CHECK(!addr_allowed(OpKind::Code32, 0x11DAC1488) && !addr_allowed(OpKind::Code32, 0x11DAC1490));
+  CHECK(!addr_allowed(OpKind::Code32, 0x11D2AC418) && !addr_allowed(OpKind::Code32, 0x11D2AC428));
   // B24: the RAM copies the camera can save to flash take no new write of any kind.
   int persistent_ok = 0;
   for (uint64_t a = 0x10F810000; a < 0x10F916400; a += 4)
@@ -247,7 +261,7 @@ static void test_boot_flow_and_logs() {
   auto st = cam.status();
   CHECK(st->os_running);
   auto logs = cam.read_logs();
-  CHECK(logs.ok() && logs->ram_log.find("Lightbulb OS v1.6.2") != std::string::npos);
+  CHECK(logs.ok() && logs->ram_log.find("Lightbulb OS v1.8") != std::string::npos);
   auto seq = cam.unload_to_rec();
   CHECK(seq.ok());
   st = cam.status();
@@ -742,9 +756,55 @@ static void test_document_card() {
   CHECK(text("BULB.TXT") == "old build" && !b.stat("/saf/1/BULB.NEW").exists);
   auto cards = lb::scan_cards({"/saf/1"});
   CHECK(!cards.empty() && cards[0].vol.label == "LUMIX" && cards[0].has_bulb && !cards[0].bulb_sha256.empty());
+  CHECK(!cards[0].vol.folder_only);
+  {
+    // Android 11+ hands out a folder of the card (DATA), never its top folder: such a card is
+    // for clips only, and BULB.TXT is not installed into it.
+    auto hex = [](const std::string& t) {
+      std::string o;
+      for (unsigned char c : t) { o += "0123456789abcdef"[c >> 4]; o += "0123456789abcdef"[c & 15]; }
+      return o;
+    };
+    std::string data_tree = "/saf/" + hex("content://com.android.externalstorage.documents/tree/1A2B-3C4D%3ADATA");
+    std::string top_tree = "/saf/" + hex("content://com.android.externalstorage.documents/tree/1A2B-3C4D%3A");
+    std::string bulb(b.files["/saf/1/BULB.TXT"].begin(), b.files["/saf/1/BULB.TXT"].end());
+    b.files[data_tree + "/RAW000.BIN"] = {'x'};
+    b.files[top_tree + "/BULB.TXT"] = {bulb.begin(), bulb.end()};
+    auto fc = lb::scan_cards({data_tree, top_tree});
+    const lb::SdCard* data_card = nullptr;
+    const lb::SdCard* top_card = nullptr;
+    for (auto& c : fc) {
+      if (c.vol.mount.generic_string() == data_tree) data_card = &c;
+      if (c.vol.mount.generic_string() == top_tree) top_card = &c;
+    }
+    CHECK(data_card && data_card->vol.folder_only);
+    CHECK(top_card && !top_card->vol.folder_only);
+  }
   CHECK(lb::write_bulbcfg("/saf/1", {{"patch.rec_cs6k", 1}}).ok());
   CHECK(lb::read_bulbcfg("/saf/1")->values.at("patch.rec_cs6k") == 1);
   CHECK(lb::list_sd_logs("/saf/1").size() == 1);
+  {
+    const std::string sb_txt =
+        "# LIGHTBULB SDBENCH\n"
+        "SCHEMA=sdbench-v3\n"
+        "SWEEP 4M 4194304 16777216 474 35.3 107 118 145 0\n"
+        "SUSTAINED_64M_MBPS=33.5\n"
+        "SUSTAINED_TAIL_MBPS=34.8\n"
+        "SUSTAINED_MIN_CHUNK_MBPS=15.9\n"
+        "SUSTAINED_MAX_MS=263\n"
+        "BEST_CHUNK_KIB=4096\n"
+        "SUSTAINED_MBPS=33.5\n"
+        "MAX_CHUNK_MS=263\n"
+        "# END_SDBENCH\n";
+    b.files["/saf/1/DATA/SDBENCH.TXT"] = {sb_txt.begin(), sb_txt.end()};
+    auto sb = lb::read_sd_bench("/saf/1");
+    CHECK(sb.has_value() && sb->exists && sb->has_64m_endurance);
+    if (sb) {
+      CHECK(sb->sustained_64m_mbps > 33.4 && sb->sustained_64m_mbps < 33.6);
+      CHECK(sb->sustained_tail_mbps > 34.7 && sb->sustained_tail_mbps < 34.9);
+      CHECK(sb->sustained_max_ms == 263 && sb->grade == SdCardGrade::GoodV30);
+    }
+  }
   lb::set_card_backend(nullptr);
 }
 
@@ -782,6 +842,19 @@ static void test_updates() {
   list.push_back(7);
   auto r = parse_releases(list.dump(), "app");
   CHECK(r && r->os && r->os->version == "1.10" && r->studio && r->studio->version == "3.0.0");
+  // Nightly builds also take the OS from nightly prereleases (never the app); stable builds never do.
+  auto nl = list;
+  nl.push_back(rel("nightly-1.10.4", "BULB.TXT", base + "nightly-1.10.4/BULB.TXT", "sha256:" + sha, body.size(), "pre"));
+  nl.push_back(rel("nightly-3.0.0.9", "app", base + "nightly-3.0.0.9/app", "sha256:" + sha, body.size(), "pre"));
+  nl.push_back(rel("nightly-1.10.5", "BULB.TXT", base + "nightly-1.10.5/BULB.TXT", "sha256:" + sha, body.size(), "draft"));
+  auto st = parse_releases(nl.dump(), "app");
+  CHECK(st && st->os->version == "1.10" && st->studio->version == "3.0.0");
+  auto ng = parse_releases(nl.dump(), "app", true);
+  CHECK(ng && ng->os->version == "1.10.4" && ng->studio->version == "3.0.0");
+  // A stable release newer than the last nightly wins on the nightly channel too.
+  nl.push_back(rel("os-v1.11", "BULB.TXT", base + "os-v1.11/BULB.TXT", "sha256:" + sha, body.size()));
+  CHECK(parse_releases(nl.dump(), "app", true)->os->version == "1.11");
+  CHECK(version_newer("1.6.2.7", "1.6.2") && version_newer("1.6.3", "1.6.2.7"));
   CHECK(parse_releases("[]", "app") && !parse_releases("[]", "app")->os);
   CHECK(!parse_releases("{\"message\":\"Not Found\"}", "app") && !parse_releases("<html>", "app"));
   CHECK(parse_releases(R"([{"tag_name":null,"assets":3},{"tag_name":"os-v1","assets":[{"name":5}]}])", "app"));
@@ -802,7 +875,7 @@ static void test_updates() {
 // The numbers below come from running mode_lab.py (see the conflict table in its data).
 static void test_modes() {
   auto& c = builtin_modes();
-  CHECK(c.modes.size() == 28 && c.cells.size() == 824 && c.stub.size() == 496);
+  CHECK(c.modes.size() == 31 && c.cells.size() == 904 && c.stub.size() == 496);
   // The display aspect code (get_movie_aspect and its caller) stays stock: changing it to 3:2
   // made 3K Open Gate 50/60p crash the camera in live view.
   bool display_code = false;
@@ -819,25 +892,25 @@ static void test_modes() {
       for (auto q : m.rows[t]) CHECK(std::count(m.rows[t + 1].begin(), m.rows[t + 1].end(), q) == 1);
     groups.insert(m.group);
   }
-  CHECK(groups.size() == 3 && !c.find("3k_og_hfr"));
-  auto& xp = c.find("6k_xpan_60p")->entries;
+  CHECK(groups.size() == 3 && !c.find("3k_og_hfr") && !c.find("6k_xpan_48p") && !c.find("6k_xpan_60p"));
+  auto& xp = c.find("6k_xpan240_60p")->entries;
   CHECK(xp[0].size == "3840x1600" && xp[0].fps == "59.94p" && xp[0].mbps == 200 && xp[1].fps == "50.00p");
-  CHECK(!c.find("6k_xpan_60p")->stock_impact.empty());
+  CHECK(!c.find("6k_xpan240_60p")->stock_impact.empty());
   int tested = 0, blocked = 0;
   for (auto& m : c.modes) tested += m.tested;
   for (auto& x : c.cells) blocked += !addr_allowed(x.kind, x.addr);
-  CHECK(tested == 5 && blocked == 0);
+  CHECK(tested == 8 && blocked == 0);  // full_height_48p moved to Experimental (8px center strip caveat)
   auto conflict = [&](const char* a, const char* b) {
     auto m = merge_modes(c, {a, b});
     return m.conflicts.empty() ? 0 : m.conflicts[0].hard ? 2 : 1;
   };
   CHECK(conflict("full_height_48p", "2k_og_120p") == 0);
   CHECK(conflict("full_height_48p", "ff_12bit_48p") == 0);
-  CHECK(conflict("full_height_48p", "6k_xpan_60p") == 0);  // zero crop clash after dropping asp=0!
-  CHECK(conflict("6k_xpan_60p", "2k_og_120p") == 1);
-  CHECK(conflict("6k_xpan_60p", "ff_12bit_48p") == 2);
-  CHECK(conflict("6k_xpan_60p", "3k_og_60p") == 2);
-  auto all = merge_modes(c, {"full_height_48p", "6k_xpan_60p", "ff_12bit_48p", "2k_og_120p"});
+  CHECK(conflict("full_height_48p", "6k_xpan240_60p") == 0);  // zero crop clash after dropping asp=0!
+  CHECK(conflict("6k_xpan240_60p", "2k_og_120p") == 1);
+  CHECK(conflict("6k_xpan240_60p", "ff_12bit_48p") == 2);
+  CHECK(conflict("6k_xpan240_60p", "3k_og_60p") == 2);
+  auto all = merge_modes(c, {"full_height_48p", "6k_xpan240_60p", "ff_12bit_48p", "2k_og_120p"});
   CHECK(all.rows[kRowsListNtsc].size() == 7 && all.rows[kRowsList24].empty());
   // Modes that can't be on together: the generator's lists (also in Lightbulb OS) match the rule here.
   {
@@ -854,24 +927,32 @@ static void test_modes() {
     }
     CHECK(same && symmetric);
   }
-  auto x60 = hard_conflicts(c, "6k_xpan_60p");
+  auto x60 = hard_conflicts(c, "6k_xpan240_60p");
   CHECK(std::find(x60.begin(), x60.end(), "3k_og_60p") != x60.end() && hard_conflicts(c, "full_height_48p").empty());
-  CHECK(!modes_conflict_error(c, {"6k_xpan_60p", "3k_og_60p"}).empty() && modes_conflict_error(c, {"6k_xpan_60p", "6k_xpan_48p", "full_height_48p"}).empty());
+  CHECK(!modes_conflict_error(c, {"6k_xpan240_60p", "3k_og_60p"}).empty() && modes_conflict_error(c, {"6k_xpan240_60p", "6k_xpan240_48p", "full_height_48p"}).empty());
   ModeSet every;  // as many as can be on together: each mode unless it conflicts with an earlier one
   for (auto& m : c.modes) {
     auto ex = hard_conflicts(c, m.id);
     if (std::none_of(ex.begin(), ex.end(), [&](auto& id) { return every.count(id) != 0; })) every.insert(m.id);
   }
-  CHECK(every.size() >= 20 && modes_conflict_error(c, every).empty());
+  CHECK(every.size() >= 19 && modes_conflict_error(c, every).empty());
   // The sensor crop table is not soft: 6K XPan 48p and 2K Open Gate 120p need different full-frame 16:9 crops.
-  auto x48 = hard_conflicts(c, "6k_xpan_48p");
+  auto x48 = hard_conflicts(c, "6k_xpan240_48p");
   CHECK(std::find(x48.begin(), x48.end(), "2k_og_120p") != x48.end() && std::find(x48.begin(), x48.end(), "3k_ultra_hfr") != x48.end());
   // Patches that rebuild the same entries as a mode, or set the same sensor mode as another patch.
   {
     auto& pc = builtin_catalog();
     auto conf = [&](const char* id, int ch) { return patch_mode_conflicts(c, *pc.find(id), ch); };
     auto has = [](const std::vector<std::string>& v, const char* id) { return std::find(v.begin(), v.end(), id) != v.end(); };
-    CHECK(has(conf("rec_cs4k_60p", 2), "3k_og_60p") && has(conf("rec_cs4k_60p", 2), "6k_xpan_60p") && conf("rec_cs4k_60p", 1).empty());
+    CHECK(has(conf("rec_cs4k_60p", 2), "3k_og_60p") && has(conf("rec_cs4k_60p", 2), "6k_xpan240_60p"));
+    // CinemaScope 4K 4096x1728 goes with every mode that keeps C4K at 1728 lines; 8:3 XPan records 1536.
+    CHECK(conf("rec_cs4k_60p", 1) == std::vector<std::string>{"6k_xpan83_48p"});
+    // The two XPan variants change the same cells to other sizes: one variant at a time. Within a
+    // variant, 48p and 50/60p agree on every shared cell and go together.
+    auto family = [](const std::string& id) { return id.substr(0, id.rfind('_')); };
+    for (const char* a : {"6k_xpan240_48p", "6k_xpan83_48p", "6k_xpan240_60p", "6k_xpan83_60p"})
+      for (const char* b : {"6k_xpan240_48p", "6k_xpan83_48p", "6k_xpan240_60p", "6k_xpan83_60p"})
+        if (std::string(a) != b) CHECK(has(hard_conflicts(c, a), b) == (family(a) != family(b)));
     CHECK(conf("rec_cs6k", 1) == std::vector<std::string>{"6k_xpan_24p"} && conf("rec_og_size", 4) == std::vector<std::string>{"3k_og_24p"});
     CHECK(patches_clash(*pc.find("rec_cs6k"), 2, *pc.find("rec_sensor_lab"), 2) && !patches_clash(*pc.find("rec_cs6k"), 2, *pc.find("rec_sensor_lab"), 1));
     // Processing patches go with every mode and every other patch.
@@ -892,7 +973,7 @@ static void test_modes() {
     auto e1 = selection_conflict_error(pc, c, {{"rec_cs4k_60p", 2}}, {"3k_og_60p"});
     auto e2 = selection_conflict_error(pc, c, {{"rec_cs6k", 2}, {"rec_sensor_lab", 3}}, {});
     CHECK(e1.find("can't be on together") != std::string::npos && e1.find("CinemaScope") != std::string::npos && e2.find("Sensor Lab") != std::string::npos);
-    CHECK(selection_conflict_error(pc, c, {{"rec_cs4k_60p", 1}, {"rec_cs6k", 0}}, {"6k_xpan_48p"}).empty());
+    CHECK(selection_conflict_error(pc, c, {{"rec_cs4k_60p", 1}, {"rec_cs6k", 0}}, {"6k_xpan240_48p"}).empty());
   }
 
   auto link = std::make_unique<MockLink>();
@@ -911,9 +992,9 @@ static void test_modes() {
   CHECK(!cam.status()->modes_active);
   // Modes that can't be on together are refused before anything is read or written.
   size_t writes0 = raw->writes().size();
-  auto both = cam.set_modes({"6k_xpan_60p", "3k_og_60p"}, {}, false);
+  auto both = cam.set_modes({"6k_xpan240_60p", "3k_og_60p"}, {}, false);
   CHECK(!both && both.error().find("can't be on together") != std::string::npos && raw->writes().size() == writes0);
-  CHECK(!cam.set_modes({"6k_xpan_60p", "3k_og_60p"}, {}, true));
+  CHECK(!cam.set_modes({"6k_xpan240_60p", "3k_og_60p"}, {}, true));
   CHECK(!cam.set_modes({"3k_og_60p"}, {{"rec_cs4k_60p", 2}}, false) && raw->writes().size() == writes0);
   auto dry = cam.set_modes({"2k_og_120p"}, {}, true);
   CHECK(dry && *dry > 150 && !cam.status()->modes_active && raw->writes().empty());
@@ -936,6 +1017,11 @@ static void test_modes() {
   CHECK(cells_are(merge_modes(c, two)));
   CHECK(*raw->read32(0x1028CF4C0) == 0x010100DB && *raw->read32(0x1028CF4F0) == 0x010100FB && *raw->read32(0x1028CF500) == 0xFFFF);
   CHECK(*raw->read32(0x11CB4AA68) == 0x028CF000 && *raw->read32(0x11D001D40) == 0x028D0A00);
+  // The 4:2:2 twins (0x016E, 0x0111, 0x00E8) show the modes' texts but keep their stock size and record
+  // green (PS529169): written after the copy, their rows point at the modes' entries, flag bits kept.
+  CHECK(*raw->read32(0x1028CF000 + 0x380) == 0x0101016F && *raw->read32(0x1028CF000 + 0x390) == 0x0101816F);
+  CHECK(*raw->read32(0x1028D0000 + 0x1E0) == 0x010100FB && *raw->read32(0x1028D0000 + 0x060) == 0x010100D9);
+  CHECK(merge_modes(c, two).swaps.size() == 8 && merge_modes(c, {"ff_12bit_48p"}).swaps.empty());  // 4K size kept: 4:2:2 is fine
   CHECK(cam.set_modes(one, {}, false) && cam.status()->modes == one);  // one is taken away again
   bool back = true;
   for (auto& [i, v] : merge_modes(c, {"full_height_48p"}).cells)
@@ -962,7 +1048,7 @@ static void test_modes() {
   CHECK(stock);
   // A patch that stays on keeps its cells when a mode that shares them (same values) goes away.
   CHECK(cam.apply({{"rec_cs4k_60p", 1}}, false));
-  CHECK(cam.set_modes({"6k_xpan_48p"}, {{"rec_cs4k_60p", 1}}, false) && cam.set_modes({}, {{"rec_cs4k_60p", 1}}, false));
+  CHECK(cam.set_modes({"6k_xpan240_48p"}, {{"rec_cs4k_60p", 1}}, false) && cam.set_modes({}, {{"rec_cs4k_60p", 1}}, false));
   CHECK(cam.status()->patch_states["rec_cs4k_60p"] == 1);
   // A patch and a mode that need different values are refused.
   CHECK(cam.apply({{"rec_cs4k_60p", 0}, {"rec_og_size", 4}}, false));
@@ -1296,6 +1382,1549 @@ static void test_log_and_jobs() {
   CHECK(!ec && !fs::exists(dir));
 }
 
+static uint32_t test_crc32(const uint8_t* p, size_t n) {
+  uint32_t c = 0xFFFFFFFFU;
+  for (size_t i = 0; i < n; ++i) {
+    c ^= p[i];
+    for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320U & (0U - (c & 1U)));
+  }
+  return c ^ 0xFFFFFFFFU;
+}
+
+static void push_u16(std::vector<uint8_t>& b, uint16_t v) {
+  b.push_back(static_cast<uint8_t>(v & 0xFF));
+  b.push_back(static_cast<uint8_t>(v >> 8));
+}
+
+static void push_u32(std::vector<uint8_t>& b, uint32_t v) {
+  for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+}
+
+static void push_u64(std::vector<uint8_t>& b, uint64_t v) {
+  for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+}
+
+static void test_export_folder_name() {
+  CHECK(cinemadng_folder_name("", "RAW028") == "RAW028_CinemaDNG");
+  CHECK(cinemadng_folder_name("{clip}_CinemaDNG", "RAW028") == "RAW028_CinemaDNG");
+  CHECK(cinemadng_folder_name("Shoot A/{clip}: take?", "RAW028") == "Shoot A_RAW028_ take_");
+  CHECK(cinemadng_folder_name("  {clip} grade. ", "RAW1") == "RAW1 grade");
+  CHECK(cinemadng_folder_name(" .. ", "RAW1") == "RAW1_CinemaDNG");
+  TempDir t;
+  CHECK(unused_folder(t.p, "A") == t.p / "A");
+  fs::create_directories(t.p / "A");
+  CHECK(unused_folder(t.p, "A") == t.p / "A_2");
+  fs::create_directories(t.p / "A_2");
+  CHECK(unused_folder(t.p, "A") == t.p / "A_3");
+}
+
+static void test_raw_dng() {
+  // 1) User-friendly SD speed benchmark parsing & card grading (all 5 tiers + stall check)
+  const std::string v30_txt =
+      "# LIGHTBULB SDBENCH\n"
+      "SCHEMA=SDBENCH_V1\n"
+      "SWEEP 64K 65536 33554432 2380 14.1 1 4 19 0\n"
+      "SWEEP 256K 262144 33554432 1320 25.4 5 10 38 0\n"
+      "SWEEP 1M 1048576 33554432 970 34.6 24 30 62 0\n"
+      "SWEEP 4M 4194304 33554432 848 39.6 92 106 144 0\n"
+      "SUSTAINED_MBPS=39.6\n"
+      "BEST_CHUNK_KIB=4096\n"
+      "MAX_CHUNK_MS=144\n"
+      "# END_SDBENCH\n";
+  auto rep = parse_sdbench_text(v30_txt);
+  CHECK(rep.exists);
+  CHECK(rep.sweeps.size() == 4);
+  CHECK(rep.best_mbps > 39.5 && rep.best_mbps < 39.7);
+  CHECK(rep.best_chunk_kib == 4096);
+  CHECK(rep.max_stall_ms == 144);
+  CHECK(rep.stalls_ok);
+  CHECK(rep.grade == SdCardGrade::GoodV30);
+  CHECK(rep.modes.size() == 6);
+  CHECK(rep.modes[0].continuous_ok);   // 1080p LOG6/LOG7 (21 MB/s)
+  CHECK(rep.modes[1].continuous_ok);   // 2K OG LOG6/LOG7 (27 MB/s)
+  CHECK(rep.modes[2].continuous_ok);   // 3K 2.39:1 LOG6 6:1 (30 MB/s)
+  CHECK(rep.modes[3].continuous_ok);   // 3K 2.39:1 LOG7 5:1 (37 MB/s)
+  CHECK(!rep.modes[4].continuous_ok);  // 2K OG Lossless (49 MB/s)
+  CHECK(!rep.modes[5].continuous_ok);  // 3K OG LOG6/LOG7 (59 MB/s)
+
+  // 64 MiB endurance pass + SLC cache drop detection
+  const std::string slc_txt =
+      "SWEEP 4M 4194304 16777216 400 41.9 95 100 110 0\n"
+      "SUSTAINED_64M_MBPS=31.0\n"
+      "SUSTAINED_TAIL_MBPS=28.5\n"
+      "SUSTAINED_MIN_CHUNK_MBPS=24.2\n"
+      "SUSTAINED_MAX_MS=173\n"
+      "SUSTAINED_MBPS=28.5\n"
+      "# END_SDBENCH\n";
+  auto slc = parse_sdbench_text(slc_txt);
+  CHECK(slc.has_64m_endurance && slc.slc_drop_detected);
+  CHECK(slc.grade == SdCardGrade::FairBasic);
+  CHECK(slc.sustained_max_ms == 173 && slc.stalls_ok);
+
+  CHECK(parse_sdbench_text("SUSTAINED_MBPS=14.2\nMAX_CHUNK_MS=500\n").grade == SdCardGrade::TooSlow);
+  CHECK(!parse_sdbench_text("SUSTAINED_MBPS=14.2\nMAX_CHUNK_MS=500\n").stalls_ok);
+  CHECK(parse_sdbench_text("SUSTAINED_MBPS=24.0\n").grade == SdCardGrade::FairBasic);
+  CHECK(parse_sdbench_text("SUSTAINED_MBPS=62.5\n").grade == SdCardGrade::GreatV60);
+  CHECK(parse_sdbench_text("SUSTAINED_MBPS=125.0\n").grade == SdCardGrade::ExcellentV90);
+  CHECK(!parse_sdbench_text("# empty\n").exists);
+
+  TempDir sd;
+  fs::create_directories(sd.p / "DATA");
+  write_file(sd.p / "DATA" / "SDBENCH.TXT", v30_txt);
+  auto from_sd = read_sd_bench(sd.p);
+  CHECK(from_sd.has_value());
+  CHECK(from_sd->grade == SdCardGrade::GoodV30);
+
+  // 2) Cinema frame rate snapping
+  CHECK(snap_cinema_fps(23.976) == std::make_pair(24000, 1001));
+  CHECK(snap_cinema_fps(24.10)  == std::make_pair(24, 1));
+  CHECK(snap_cinema_fps(25.02)  == std::make_pair(25, 1));
+  CHECK(snap_cinema_fps(29.97)  == std::make_pair(30000, 1001));
+  CHECK(snap_cinema_fps(59.94)  == std::make_pair(60000, 1001));
+
+  // 3) Codec decoders: RAW16, HW12P/RAW12P, LOG8_RAW + malformed rejection
+  const uint32_t W = 16, H = 4, N = W * H;
+  std::vector<uint8_t> raw16_bytes(N * 2);
+  for (uint32_t i = 0; i < N; ++i) {
+    uint16_t v = static_cast<uint16_t>(512 + i * 256);
+    raw16_bytes[i * 2]     = static_cast<uint8_t>(v & 0xFF);
+    raw16_bytes[i * 2 + 1] = static_cast<uint8_t>(v >> 8);
+  }
+  auto d16 = decode_s5rv_payload(0, raw16_bytes.data(), raw16_bytes.size(), W, H);
+  CHECK(d16.ok() && d16->size() == N);
+  CHECK((*d16)[0] == 512 && (*d16)[10] == static_cast<uint16_t>(512 + 10 * 256));
+
+  std::vector<uint8_t> hw12p_bytes((N * 3) / 2);
+  for (uint32_t i = 0; i < N; i += 2) {
+    uint32_t a = (32U + i * 17U) & 0xFFFU;
+    uint32_t b = (32U + (i + 1U) * 17U) & 0xFFFU;
+    size_t o = (i / 2) * 3;
+    hw12p_bytes[o]     = static_cast<uint8_t>(a & 0xFFU);
+    hw12p_bytes[o + 1] = static_cast<uint8_t>(((a >> 8) & 0x0FU) | ((b & 0x0FU) << 4));
+    hw12p_bytes[o + 2] = static_cast<uint8_t>((b >> 4) & 0xFFU);
+  }
+  auto d12 = decode_s5rv_payload(6, hw12p_bytes.data(), hw12p_bytes.size(), W, H);
+  CHECK(d12.ok() && d12->size() == N);
+  CHECK((*d12)[0] == (32U << 4) && (*d12)[1] == ((32U + 17U) << 4));
+  CHECK((*d12)[N - 1] == (((32U + (N - 1U) * 17U) & 0xFFFU) << 4));
+
+  std::vector<uint8_t> log8_bytes(N);
+  for (uint32_t i = 0; i < N; ++i) log8_bytes[i] = static_cast<uint8_t>(i * 4);
+  auto dlog = decode_s5rv_payload(5, log8_bytes.data(), log8_bytes.size(), W, H);
+  CHECK(dlog.ok() && dlog->size() == N);
+  CHECK((*dlog)[0] == 16);  // midpoint of [0, 1] in 12-bit << 4
+  CHECK((*dlog)[N - 1] > (*dlog)[N / 2] && (*dlog)[N / 2] > (*dlog)[1]);
+
+  CHECK(!decode_s5rv_payload(6, hw12p_bytes.data(), hw12p_bytes.size() - 3, W, H).ok());
+  CHECK(!decode_s5rv_payload(99, hw12p_bytes.data(), hw12p_bytes.size(), W, H).ok());
+
+  // LOG8_DPCM (codec 3): row 0 h=0 (constant), row 1 h=2 (zigzag +1/-1 with 4 pad bits)
+  std::vector<uint8_t> dpcm;
+  // Row 0: hdr=0x00, v0=10, v1=20 -> 16 pixels alternating 10, 20
+  dpcm.push_back(0x00);
+  dpcm.push_back(10);
+  dpcm.push_back(20);
+  // Row 1: hdr=0x02, v0=10, v1=20, then 14 2-bit residuals: zigzag 2 (+1) for even, 1 (-1) for odd
+  dpcm.push_back(0x02);
+  dpcm.push_back(10);
+  dpcm.push_back(20);
+  uint64_t rbits = 0;
+  for (int i = 0; i < 14; ++i) rbits |= static_cast<uint64_t>((i & 1) ? 1U : 2U) << (i * 2);
+  for (int b = 0; b < 4; ++b) dpcm.push_back(static_cast<uint8_t>((rbits >> (b * 8)) & 0xFFU));
+  auto ddpcm = decode_s5rv_payload(3, dpcm.data(), dpcm.size(), 16, 2);
+  CHECK(ddpcm.ok() && ddpcm->size() == 32);
+  if (ddpcm.ok()) {
+    CHECK((*ddpcm)[0] == (*ddpcm)[14]);   // row 0 even pixels equal
+    CHECK((*ddpcm)[1] == (*ddpcm)[15]);   // row 0 odd pixels equal
+    CHECK((*ddpcm)[16 + 14] > (*ddpcm)[16 + 0]);  // row 1 even increased by +7
+    CHECK((*ddpcm)[16 + 15] < (*ddpcm)[16 + 1]);  // row 1 odd decreased by -7
+  }
+
+  // 4) Synthetic 2-frame S5RV v1 HW12P clip -> scan_sd_raw_clips -> inspect -> DaVinci CinemaDNG export
+  std::vector<uint8_t> clip;
+  // 64-byte S5RV file header
+  push_u32(clip, 0x56523553U);  // "S5RV"
+  push_u16(clip, 1);            // version
+  push_u16(clip, 64);           // header_bytes
+  push_u32(clip, W);
+  push_u32(clip, H);
+  push_u16(clip, 16);           // bits_in
+  push_u16(clip, 512);          // black_level
+  clip.push_back(0);            // cfa_phase RGGB
+  clip.push_back(6);            // codec_id HW12P
+  clip.push_back(1);            // rec_mode BURST
+  clip.push_back(0);            // crop_id 0
+  push_u32(clip, 24000000U);    // cntvct_hz
+  push_u32(clip, 0);            // start_cntvct_lo
+  push_u32(clip, 0);            // start_cntvct_hi
+  push_u32(clip, 0);            // sensor_stride_bytes
+  for (int i = 0; i < 20; ++i) clip.push_back(0);
+  uint32_t hcrc = test_crc32(clip.data(), 60);
+  push_u32(clip, hcrc);
+  CHECK(clip.size() == 64);
+
+  // Two frames spaced 41.67 ms apart (1,000,000 ticks @ 24 MHz = 24.0 fps)
+  for (uint32_t fi = 0; fi < 2; ++fi) {
+    std::vector<uint8_t> fhdr;
+    push_u32(fhdr, 0x52463553U);  // "S5FR"
+    push_u32(fhdr, fi);
+    push_u64(fhdr, static_cast<uint64_t>(fi) * 1000000ULL);
+    push_u32(fhdr, static_cast<uint32_t>(hw12p_bytes.size()));
+    push_u32(fhdr, test_crc32(hw12p_bytes.data(), hw12p_bytes.size()));
+    push_u16(fhdr, 0);
+    push_u16(fhdr, 1);  // bit 0 = payload_crc_valid
+    push_u32(fhdr, test_crc32(fhdr.data(), 28));
+    CHECK(fhdr.size() == 32);
+    clip.insert(clip.end(), fhdr.begin(), fhdr.end());
+    clip.insert(clip.end(), hw12p_bytes.begin(), hw12p_bytes.end());
+  }
+  // 32-byte footer (s5rv_end_hdr_t)
+  std::vector<uint8_t> ftr;
+  push_u32(ftr, 0x4E453553U);  // "S5EN"
+  push_u32(ftr, 2);            // frame_count
+  push_u64(ftr, clip.size());  // total_bytes prior to footer
+  push_u64(ftr, 2000000ULL);   // end_ticks
+  push_u32(ftr, 0);            // dropped
+  push_u32(ftr, test_crc32(ftr.data(), 28));
+  CHECK(ftr.size() == 32);
+  clip.insert(clip.end(), ftr.begin(), ftr.end());
+
+  fs::path clip_path = sd.p / "DATA" / "RAW007.BIN";
+  {
+    std::ofstream f(clip_path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(clip.data()), static_cast<std::streamsize>(clip.size()));
+  }
+  fs::path clip_older = sd.p / "DATA" / "RAW002.BIN";
+  {
+    std::ofstream f(clip_older, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(clip.data()), static_cast<std::streamsize>(clip.size()));
+  }
+
+  auto clips = scan_sd_raw_clips(sd.p);
+  CHECK(clips.size() == 2);
+  if (clips.size() < 2) return;
+  CHECK(clips[0].name == "RAW007.BIN");  // newest recorded clip first!
+  CHECK(clips[1].name == "RAW002.BIN");
+  CHECK(clips[0].width == W && clips[0].height == H);
+  CHECK(clips[0].codec_id == 6 && clips[0].codec_name == "HW12P");
+  CHECK(clips[0].frame_count == 2 && clips[0].has_footer && !clips[0].truncated);
+  CHECK(clips[0].fps_num == 24 && clips[0].fps_den == 1);
+
+  int prog_calls = 0;
+  auto exp = export_s5rv_to_cinemadng(clip_path, sd.p / "exports", [&](const std::string&, float) {
+    ++prog_calls;
+    return true;
+  });
+  CHECK(exp.ok());
+  CHECK(exp->frames_exported == 2);
+  CHECK(exp->fps_num == 24 && exp->fps_den == 1);
+  CHECK(prog_calls >= 2);
+  CHECK(fs::is_regular_file(exp->out_dir / "RAW007_000000.dng"));
+  CHECK(fs::is_regular_file(exp->out_dir / "RAW007_000001.dng"));
+  CHECK(fs::is_regular_file(exp->out_dir / "manifest.json"));
+
+  // Verify CinemaDNG 1.4 TIFF structure (34 strictly ascending tags incl. FrameRate 51044)
+  std::string dng = read_file(exp->out_dir / "RAW007_000000.dng");
+  CHECK(dng.size() > N * 2 + 400);
+  CHECK(dng[0] == 'I' && dng[1] == 'I' && static_cast<uint8_t>(dng[2]) == 42);
+  auto u16at = [&](size_t o) -> uint16_t {
+    return static_cast<uint16_t>(static_cast<uint8_t>(dng[o]) | (static_cast<uint8_t>(dng[o + 1]) << 8));
+  };
+  auto u32at = [&](size_t o) -> uint32_t {
+    return static_cast<uint32_t>(static_cast<uint8_t>(dng[o])) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(dng[o + 1])) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(dng[o + 2])) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(dng[o + 3])) << 24);
+  };
+  uint32_t ifd_off = u32at(4);
+  uint16_t ntags = u16at(ifd_off);
+  CHECK(ntags == 34);
+  uint16_t prev_tag = 0;
+  bool has_framerate = false, has_cm1 = false, has_cm2 = false, has_active_area = false;
+  bool has_tc = false, has_reel = false;
+  uint32_t white = 0, illum1 = 0;
+  for (uint16_t t = 0; t < ntags; ++t) {
+    uint16_t tag = u16at(ifd_off + 2 + t * 12);
+    if (tag == 50717) white = u32at(ifd_off + 2 + t * 12 + 8);
+    if (tag == 50778) illum1 = u16at(ifd_off + 2 + t * 12 + 8);
+    if (tag == 51043) has_tc = true;
+    if (tag == 51081) has_reel = true;
+    CHECK(tag > prev_tag);
+    prev_tag = tag;
+    if (tag == 51044) {
+      has_framerate = true;
+      uint32_t voff = u32at(ifd_off + 2 + t * 12 + 8);
+      CHECK(u32at(voff) == 24 && u32at(voff + 4) == 1);
+    }
+    if (tag == 50721) has_cm1 = true;
+    if (tag == 50722) has_cm2 = true;
+    if (tag == 50829) has_active_area = true;
+  }
+  // One D65 colour matrix (the DC-S5M2's), white at the sensor's clip point, timecode and reel name.
+  CHECK(has_framerate && has_cm1 && !has_cm2 && has_active_area);
+  CHECK(white == 63984 && illum1 == 21);
+  CHECK(has_tc && has_reel);
+  CHECK(dng.find("Panasonic") != std::string::npos);
+  CHECK(dng.find("DC-S5M2") != std::string::npos);
+
+  // 5) Detailed inspector, random-access decode, Bayer preview demosaic & trimmed FPS-override export
+  auto det = inspect_s5rv_clip_detailed(clip_path);
+  CHECK(det.ok() && det->frames.size() == 2);
+  if (det.ok()) {
+    CHECK(det->frames[1].dt_ms > 41.0f && det->frames[1].dt_ms < 42.5f);
+    CHECK(det->compression_ratio > 1.3 && det->compression_ratio < 1.4);
+    auto f1 = decode_s5rv_frame_at(*det, 1);
+    CHECK(f1.ok() && f1->size() == N);
+    if (f1.ok()) {
+      auto prev = demosaic_bayer_preview(f1->data(), W, H, 512, 0, 0.5f, 2, 0);
+      CHECK(prev.width == W / 2 && prev.height == H / 2);
+      CHECK(prev.rgba.size() == (W / 2) * (H / 2) * 4);
+      uint32_t hsum = 0;
+      for (uint32_t c : prev.hist_luma) hsum += c;
+      CHECK(hsum == prev.width * prev.height);
+
+      // Verify V-Log view mode lifts shadows to Panasonic V-Log 0.125 floor (>= 31/255) and differs from LUT
+      auto prev_vlog = demosaic_bayer_preview(f1->data(), W, H, 512, 0, 0.5f, 2, 1);
+      CHECK(prev_vlog.width == prev.width && prev_vlog.height == prev.height);
+      CHECK(prev_vlog.rgba[0] >= 31 && prev_vlog.rgba[1] >= 31 && prev_vlog.rgba[2] >= 31);
+      CHECK(prev_vlog.rgba != prev.rgba);
+
+      // Full resolution (zoomed player): one pixel per sensor pixel, and on a flat field every
+      // pixel has exactly the half-resolution colour (only the sampling differs).
+      auto full = demosaic_bayer_preview(f1->data(), W, H, 512, 0, 0.5f, 2, 0, 0, true);
+      CHECK(full.width == W && full.height == H && full.rgba.size() == size_t(W) * H * 4);
+      std::vector<uint16_t> flat(N);
+      for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) flat[size_t(y) * W + x] = uint16_t((y & 1) ? ((x & 1) ? 9000 : 15000) : ((x & 1) ? 15000 : 11000));
+      auto fh = demosaic_bayer_preview(flat.data(), W, H, 512, 0, 0.f, 0, 0);
+      auto ff = demosaic_bayer_preview(flat.data(), W, H, 512, 0, 0.f, 0, 0, 0, true);
+      bool same = ff.width == W;
+      for (uint32_t y = 0; same && y < H; y += 7)
+        for (uint32_t x = 0; same && x < W; x += 5)
+          for (int c = 0; c < 3; ++c)
+            same = same && ff.rgba[(size_t(y) * W + x) * 4 + c] == fh.rgba[(size_t(y / 2) * (W / 2) + x / 2) * 4 + c];
+      CHECK(same);
+    }
+  }
+
+  // 6) A dropped frame (one 24p period missing between frames 1 and 2) is filled with the
+  //    previous frame, and the player's white balance becomes the DNG's AsShotNeutral.
+  {
+    std::vector<uint8_t> gclip(clip.begin(), clip.begin() + 64);
+    auto put32 = [&](size_t o, uint32_t v) { for (int b = 0; b < 4; ++b) gclip[o + b] = static_cast<uint8_t>(v >> (8 * b)); };
+    put32(48, 24);  // fps_num: the sensor's rate, as the recorder writes it
+    put32(52, 1);   // fps_den
+    put32(60, test_crc32(gclip.data(), 60));
+    const uint64_t ticks[3] = {0, 1000000ULL, 3000000ULL};
+    for (uint32_t fi = 0; fi < 3; ++fi) {
+      std::vector<uint8_t> fhdr;
+      push_u32(fhdr, 0x52463553U);
+      push_u32(fhdr, fi);
+      push_u64(fhdr, ticks[fi]);
+      push_u32(fhdr, static_cast<uint32_t>(hw12p_bytes.size()));
+      push_u32(fhdr, test_crc32(hw12p_bytes.data(), hw12p_bytes.size()));
+      push_u16(fhdr, 0);
+      push_u16(fhdr, 1);
+      push_u32(fhdr, test_crc32(fhdr.data(), 28));
+      gclip.insert(gclip.end(), fhdr.begin(), fhdr.end());
+      gclip.insert(gclip.end(), hw12p_bytes.begin(), hw12p_bytes.end());
+    }
+    fs::path gpath = sd.p / "gap" / "RAW050.BIN";
+    fs::create_directories(gpath.parent_path());
+    {
+      std::ofstream f(gpath, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(gclip.data()), static_cast<std::streamsize>(gclip.size()));
+    }
+    RawExportOptions gopt;
+    gopt.wb_gain_r = 1.25f;  // AsShotNeutral R = 1/1.25 = 0.8
+    gopt.wb_gain_b = 2.5f;   // AsShotNeutral B = 1/2.5 = 0.4
+    auto gexp = export_s5rv_to_cinemadng(gpath, sd.p / "gap_out", nullptr, gopt);
+    CHECK(gexp.ok());
+    if (gexp.ok()) {
+      CHECK(gexp->frames_exported == 3);
+      CHECK(gexp->frames_repeated == 1);
+      for (int k = 0; k < 4; ++k) CHECK(fs::is_regular_file(gexp->out_dir / ("RAW050_00000" + std::to_string(k) + ".dng")));
+      CHECK(!fs::exists(gexp->out_dir / "RAW050_000004.dng"));
+      CHECK(read_file(gexp->out_dir / "RAW050_000002.dng") == read_file(gexp->out_dir / "RAW050_000001.dng"));
+      std::string g = read_file(gexp->out_dir / "RAW050_000000.dng");
+      auto g32 = [&](size_t o) -> uint32_t {
+        uint32_t v = 0;
+        for (int b = 0; b < 4; ++b) v |= static_cast<uint32_t>(static_cast<uint8_t>(g[o + b])) << (8 * b);
+        return v;
+      };
+      uint32_t gifd = g32(4);
+      uint16_t gn = static_cast<uint16_t>(g32(gifd) & 0xFFFFU);
+      bool found = false;
+      for (uint16_t t = 0; t < gn; ++t) {
+        size_t e = gifd + 2 + t * 12;
+        if ((g32(e) & 0xFFFFU) != 50728) continue;
+        uint32_t v = g32(e + 8);
+        found = g32(v) == 8000 && g32(v + 8) == 10000 && g32(v + 16) == 4000;
+      }
+      CHECK(found);
+      CHECK(read_file(gexp->out_dir / "manifest.json").find("\"frames_repeated\": 1") != std::string::npos);
+    }
+    RawExportOptions nofill;
+    nofill.fill_gaps = false;
+    auto nexp = export_s5rv_to_cinemadng(gpath, sd.p / "gap_nofill", nullptr, nofill);
+    CHECK(nexp.ok() && nexp->frames_repeated == 0 && !fs::exists(nexp->out_dir / "RAW050_000003.dng"));
+  }
+
+  // 7) Audio recorded into the clip (S5AU chunks): parsed, played back with gaps as silence,
+  //    and exported as a WAV cut to the exported frames.
+  {
+    std::vector<uint8_t> aclip(clip.begin(), clip.begin() + 64);
+    auto put32 = [&](size_t o, uint32_t v) { for (int b = 0; b < 4; ++b) aclip[o + b] = static_cast<uint8_t>(v >> (8 * b)); };
+    put32(48, 24);
+    put32(52, 1);
+    put32(60, test_crc32(aclip.data(), 60));
+    auto pcm = [](uint32_t first, uint32_t n) {
+      std::vector<uint8_t> b;
+      for (uint32_t k = 0; k < n; ++k) {
+        uint16_t l = static_cast<uint16_t>((first + k) & 0x7FFF);
+        push_u16(b, l);
+        push_u16(b, static_cast<uint16_t>(-static_cast<int16_t>(l)));
+      }
+      return b;
+    };
+    auto add_audio = [&](uint32_t seq, uint32_t first, uint32_t n, uint16_t flags) {
+      auto body = pcm(first, n);
+      std::vector<uint8_t> h;
+      push_u32(h, 0x55413553U);  // "S5AU"
+      push_u32(h, seq);
+      push_u64(h, 500000ULL);    // first audio block arrived 20.8 ms after frame 0
+      push_u32(h, static_cast<uint32_t>(body.size()));
+      push_u32(h, first);
+      push_u16(h, 1024);
+      push_u16(h, flags);
+      push_u32(h, test_crc32(h.data(), 28));
+      aclip.insert(aclip.end(), h.begin(), h.end());
+      aclip.insert(aclip.end(), body.begin(), body.end());
+    };
+    for (uint32_t fi = 0; fi < 3; ++fi) {
+      std::vector<uint8_t> fhdr;
+      push_u32(fhdr, 0x52463553U);
+      push_u32(fhdr, fi);
+      push_u64(fhdr, fi * 1000000ULL);
+      push_u32(fhdr, static_cast<uint32_t>(hw12p_bytes.size()));
+      push_u32(fhdr, test_crc32(hw12p_bytes.data(), hw12p_bytes.size()));
+      push_u16(fhdr, 0);
+      push_u16(fhdr, 1);
+      push_u32(fhdr, test_crc32(fhdr.data(), 28));
+      aclip.insert(aclip.end(), fhdr.begin(), fhdr.end());
+      aclip.insert(aclip.end(), hw12p_bytes.begin(), hw12p_bytes.end());
+      if (fi == 0) add_audio(0, 0, 2048, 0);
+      if (fi == 2) add_audio(1, 4096, 1024, 1);  // 2048 samples were lost before this chunk
+    }
+    fs::path apath = sd.p / "aud" / "RAW060.BIN";
+    fs::create_directories(apath.parent_path());
+    {
+      std::ofstream f(apath, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(aclip.data()), static_cast<std::streamsize>(aclip.size()));
+    }
+    auto ad = inspect_s5rv_clip_detailed(apath);
+    CHECK(ad.ok());
+    if (ad.ok()) {
+      CHECK(ad->frames.size() == 3 && !ad->info.truncated);
+      CHECK(ad->info.audio_in_clip && ad->info.audio_chunks == 2 && ad->info.audio_gaps == 1);
+      CHECK(ad->audio.size() == 2 && ad->info.audio_end_sample == 5120);
+      // Frame 0 was captured 1000 samples before the first block arrived, which held 1024 samples.
+      CHECK(std::llround(raw_audio_sample_at_ticks(ad->info, 0)) == 24);
+      auto rd = RawFileReader::open(apath);
+      CHECK(rd.ok());
+      if (rd.ok()) {
+        std::vector<int16_t> lr(2 * 8);
+        read_clip_audio(*ad, **rd, 2044, 8, lr.data());  // 2044..2047 real, 2048..2051 lost
+        CHECK(lr[0] == 2044 && lr[1] == -2044 && lr[6] == 2047 && lr[8] == 0 && lr[15] == 0);
+        read_clip_audio(*ad, **rd, 4095, 3, lr.data());
+        CHECK(lr[0] == 0 && lr[2] == 4096 && lr[4] == 4097);
+        read_clip_audio(*ad, **rd, -4, 6, lr.data());
+        CHECK(lr[6] == 0 && lr[8] == 0 && lr[9] == 0);
+      }
+      auto da = decode_s5rv_frame_at(*ad, 2);
+      CHECK(da.ok());
+    }
+    auto aexp = export_s5rv_to_cinemadng(apath, sd.p / "aud_out", nullptr, RawExportOptions{});
+    CHECK(aexp.ok());
+    if (aexp.ok()) {
+      CHECK(aexp->frames_exported == 3 && aexp->audio_copied && aexp->audio_samples == 6000);
+      std::string w = read_file(aexp->out_dir / "RAW060.wav");
+      size_t data_pos = w.find("data");
+      CHECK(w.substr(0, 4) == "RIFF" && w.find("bext") == 12 && data_pos != std::string::npos);
+      size_t pcm_off = (data_pos != std::string::npos) ? data_pos + 8 : 44;
+      CHECK(w.size() == pcm_off + 6000 * 4);
+      auto s16 = [&](size_t frame, int ch) {
+        size_t o = pcm_off + frame * 4 + ch * 2;
+        return static_cast<int16_t>(static_cast<uint8_t>(w[o]) | (static_cast<uint8_t>(w[o + 1]) << 8));
+      };
+      if (w.size() == pcm_off + 6000 * 4) {
+        CHECK(s16(0, 0) == 24 && s16(0, 1) == -24);   // starts at frame 0's sample
+        CHECK(s16(2023, 0) == 2047 && s16(2024, 0) == 0);  // then the lost audio is silent
+        CHECK(s16(4072, 0) == 4096);                  // and the next chunk lands at its own sample
+      }
+      CHECK(read_file(aexp->out_dir / "manifest.json").find("\"audio_wav\": \"RAW060.wav\"") != std::string::npos);
+    }
+    RawExportOptions noaud;
+    noaud.write_audio = false;
+    auto nexp2 = export_s5rv_to_cinemadng(apath, sd.p / "aud_none", nullptr, noaud);
+    CHECK(nexp2.ok() && !nexp2->audio_copied && !fs::exists(nexp2->out_dir / "RAW060.wav"));
+  }
+
+  // LOG7_DPCM (7) & LOG6_DPCM (8) h=0 constant-row decode checks
+  std::vector<uint8_t> d7;
+  // 2 rows of 16 px, h=0 -> 1 byte hdr + 14 bits (2 bytes) per row = 3 bytes/row
+  for (int r = 0; r < 2; ++r) {
+    d7.push_back(0x00);
+    uint32_t pair = 12U | (40U << 7);
+    d7.push_back(static_cast<uint8_t>(pair & 0xFFU));
+    d7.push_back(static_cast<uint8_t>((pair >> 8) & 0xFFU));
+  }
+  auto dec7 = decode_s5rv_payload(7, d7.data(), d7.size(), 16, 2);
+  CHECK(dec7.ok() && dec7->size() == 32 && (*dec7)[0] == (*dec7)[14] && (*dec7)[1] > (*dec7)[0]);
+
+  std::vector<uint8_t> d6;
+  for (int r = 0; r < 2; ++r) {
+    d6.push_back(0x00);
+    uint32_t pair = 6U | (20U << 6);
+    d6.push_back(static_cast<uint8_t>(pair & 0xFFU));
+    d6.push_back(static_cast<uint8_t>((pair >> 8) & 0xFFU));
+  }
+  auto dec6 = decode_s5rv_payload(8, d6.data(), d6.size(), 16, 2);
+  CHECK(dec6.ok() && dec6->size() == 32 && (*dec6)[0] == (*dec6)[14] && (*dec6)[1] > (*dec6)[0]);
+
+  // Trimmed 1-frame export with explicit 30000/1001 FPS override
+  RawExportOptions opt;
+  opt.fps_num = 30000;
+  opt.fps_den = 1001;
+  opt.start_frame = 1;
+  opt.end_frame = 2;
+  auto exp2 = export_s5rv_to_cinemadng(clip_path, sd.p / "exports_trim", nullptr, opt);
+  CHECK(exp2.ok() && exp2->frames_exported == 1 && exp2->fps_num == 30000 && exp2->fps_den == 1001);
+}
+
+
+// A test-side S5RV DPCM encoder for codes (not pixels): cross-block prediction, one residual
+// width per 16-pixel block, rows byte-aligned. Matches the camera's bitstream.
+static std::vector<uint8_t> xblk_encode_codes(const std::vector<uint16_t>& codes, uint32_t w, uint32_t h,
+                                              uint32_t bits) {
+  std::vector<uint8_t> out;
+  const uint32_t nb = (w + 15) / 16, hb = (nb + 1) / 2;
+  for (uint32_t y = 0; y < h; ++y) {
+    size_t hdr = out.size();
+    out.resize(out.size() + hb, 0);
+    uint64_t acc = 0;
+    uint32_t nbits = 0;
+    auto put = [&](uint32_t v, uint32_t k) {
+      if (!k) return;
+      acc |= static_cast<uint64_t>(v) << nbits;
+      nbits += k;
+      while (nbits >= 8) { out.push_back(static_cast<uint8_t>(acc)); acc >>= 8; nbits -= 8; }
+    };
+    uint32_t pv0 = 1U << (bits - 1), pv1 = pv0;
+    for (uint32_t b = 0; b < nb; ++b) {
+      uint32_t z = std::min<uint32_t>(16, w - b * 16);
+      const uint16_t* v = codes.data() + static_cast<size_t>(y) * w + b * 16;
+      uint32_t zz[16], k = 0;
+      for (uint32_t i = 0; i < z; ++i) {
+        int32_t pred = i >= 2 ? v[i - 2] : static_cast<int32_t>(i == 0 ? pv0 : pv1);
+        int32_t d = static_cast<int32_t>(v[i]) - pred;
+        zz[i] = static_cast<uint32_t>((d << 1) ^ (d >> 31));
+        while (k < 14 && (zz[i] >> k) != 0) ++k;
+      }
+      out[hdr + b / 2] |= static_cast<uint8_t>((b & 1) ? (k << 4) : k);
+      for (uint32_t i = 0; i < z; ++i) put(zz[i], k);
+      if (z >= 2) { pv0 = v[z - 2]; pv1 = v[z - 1]; }
+    }
+    if (nbits) out.push_back(static_cast<uint8_t>(acc));
+  }
+  return out;
+}
+
+static void test_raw_calibration() {
+  // White level: the decoded value of a sensor-clipped pixel (63995 -> 12-bit 3999) per codec.
+  CHECK(s5rv_white_level(0) == 63984 && s5rv_white_level(2) == 63984 && s5rv_white_level(6) == 63984);
+  CHECK(s5rv_white_level(3) == 63744);  // LOG8: top bin 3968..3999 decodes to 3984
+  CHECK(s5rv_white_level(7) == 64000);  // LOG7
+  CHECK(s5rv_white_level(8) == 64512);  // LOG6
+  CHECK(s5rv_white_level(4) == 63872);  // LOG9
+  auto day = s5m2_daylight_gains();
+  auto tung = s5m2_tungsten_gains();
+  CHECK(day.first > 2.1f && day.first < 2.4f && day.second > 1.3f && day.second < 1.6f);
+  CHECK(tung.first < day.first && tung.second > day.second);
+
+  // A cross-block LOG clip with a LOG8 frame and a LOG7 frame (AUTO quality): both decode, and
+  // the 8-bit export stores exactly the recorded codes.
+  TempDir td;
+  const uint32_t W = 64, H = 8, N = W * H;
+  std::vector<uint16_t> c8(N), c7(N);
+  for (uint32_t y = 0; y < H; ++y)
+    for (uint32_t x = 0; x < W; ++x) {
+      c8[y * W + x] = static_cast<uint16_t>(60 + ((x * 7 + y * 13) % 90) + (x & 1) * 5);
+      c7[y * W + x] = static_cast<uint16_t>(20 + ((x * 3 + y * 5) % 60));
+    }
+  std::vector<uint8_t> clip;
+  push_u32(clip, 0x56523553U); push_u16(clip, 1); push_u16(clip, 64);
+  push_u32(clip, W); push_u32(clip, H); push_u16(clip, 16); push_u16(clip, 512);
+  clip.push_back(0); clip.push_back(3); clip.push_back(0); clip.push_back(0);  // RGGB, LOG8, STREAM
+  push_u32(clip, 24000000U); push_u32(clip, 0); push_u32(clip, 0);
+  push_u32(clip, 1U << 3);  // flags: cross-block DPCM
+  push_u64(clip, 0); push_u32(clip, 24); push_u32(clip, 1); push_u32(clip, 2400U);
+  push_u32(clip, test_crc32(clip.data(), 60));
+  const std::vector<uint16_t>* cs[2] = {&c8, &c7};
+  const uint8_t codec[2] = {3, 7};
+  for (uint32_t fi = 0; fi < 2; ++fi) {
+    auto pl = xblk_encode_codes(*cs[fi], W, H, fi == 0 ? 8 : 7);
+    std::vector<uint8_t> fh;
+    push_u32(fh, 0x52463553U); push_u32(fh, fi); push_u64(fh, 1000000ULL * fi);
+    push_u32(fh, static_cast<uint32_t>(pl.size())); push_u32(fh, test_crc32(pl.data(), pl.size()));
+    push_u16(fh, 0); push_u16(fh, static_cast<uint16_t>(1U | ((codec[fi] + 1U) << 8)));
+    push_u32(fh, test_crc32(fh.data(), 28));
+    clip.insert(clip.end(), fh.begin(), fh.end());
+    clip.insert(clip.end(), pl.begin(), pl.end());
+  }
+  fs::path cp = td.p / "RAW040.BIN";
+  std::ofstream(cp, std::ios::binary).write(reinterpret_cast<const char*>(clip.data()), clip.size());
+  auto det = inspect_s5rv_clip_detailed(cp);
+  CHECK(det.ok() && det->frames.size() == 2 && det->info.auto_quality &&
+        (det->info.file_flags & kS5rvFlagDpcmXblk) != 0);
+  if (!det.ok() || det->frames.size() != 2) return;
+  CHECK(s5rv_frame_codec(det->info, det->frames[0].flags) == 3);
+  CHECK(s5rv_frame_codec(det->info, det->frames[1].flags) == 7);
+  auto f0 = decode_s5rv_frame_at(*det, 0);
+  auto f1 = decode_s5rv_frame_at(*det, 1);
+  CHECK(f0.ok() && f1.ok());
+  // without the cross-block flag the same payload is not the same picture
+  RawClipDetail legacy = *det;
+  legacy.info.file_flags = 0;
+  auto f0_legacy = decode_s5rv_frame_at(legacy, 0);
+  CHECK(!f0_legacy.ok() || *f0_legacy != *f0);
+
+  RawExportOptions o8;
+  o8.dng_bits = 8;
+  o8.write_audio = false;
+  auto e8 = export_s5rv_to_cinemadng(cp, td.p / "e8", nullptr, o8);
+  CHECK(e8.ok() && e8->frames_exported == 2);
+  RawExportOptions o12 = o8;
+  o12.dng_bits = 12;
+  o12.deband = false;
+  auto e12 = export_s5rv_to_cinemadng(cp, td.p / "e12", nullptr, o12);
+  CHECK(e12.ok());
+  if (e8.ok() && e12.ok() && f0.ok() && f1.ok()) {
+    for (uint32_t fi = 0; fi < 2; ++fi) {
+      std::string name = "RAW040_00000" + std::to_string(fi) + ".dng";
+      std::string d8 = read_file(e8->out_dir / name), d12 = read_file(e12->out_dir / name);
+      CHECK(d8.size() > N && d12.size() > N * 3 / 2);
+      // pixels are the last N bytes (8-bit codes) / N*1.5 bytes (12-bit, MSB first)
+      const uint8_t* p8 = reinterpret_cast<const uint8_t*>(d8.data()) + d8.size() - N;
+      bool codes_ok = true, lin_ok = true, p12_ok = true;
+      const auto& pix = fi == 0 ? *f0 : *f1;
+      for (uint32_t i = 0; i < N; ++i) codes_ok &= p8[i] == (*cs[fi])[i];
+      // LinearizationTable (50712) maps each code to the decoded value
+      size_t lt = d8.find(std::string("\x18\xC6\x03\x00", 4));
+      lin_ok = lt != std::string::npos;
+      if (lin_ok) {
+        uint32_t off = static_cast<uint8_t>(d8[lt + 8]) | (static_cast<uint8_t>(d8[lt + 9]) << 8) |
+                       (static_cast<uint8_t>(d8[lt + 10]) << 16);
+        for (uint32_t i = 0; i < N; ++i) {
+          uint32_t c = p8[i];
+          uint16_t v = static_cast<uint16_t>(static_cast<uint8_t>(d8[off + c * 2]) | (static_cast<uint8_t>(d8[off + c * 2 + 1]) << 8));
+          lin_ok &= v == pix[i];
+        }
+      }
+      // 12-bit holds noise-matched codes: its LinearizationTable maps each back to within half a
+      // step (a step is about 0.2 sigma of the sensor noise) of the decoded value.
+      const uint8_t* p12 = reinterpret_cast<const uint8_t*>(d12.data()) + d12.size() - N * 3 / 2;
+      size_t lt12 = d12.find(std::string("\x18\xC6\x03\x00", 4));
+      p12_ok = lt12 != std::string::npos;
+      const uint32_t n12 = p12_ok ? (static_cast<uint8_t>(d12[lt12 + 4]) | (static_cast<uint8_t>(d12[lt12 + 5]) << 8)) : 0;
+      const uint32_t off12 = p12_ok ? (static_cast<uint8_t>(d12[lt12 + 8]) | (static_cast<uint8_t>(d12[lt12 + 9]) << 8) |
+                                       (static_cast<uint8_t>(d12[lt12 + 10]) << 16)) : 0;
+      p12_ok &= n12 > 3500 && n12 <= 4096;
+      auto lin12 = [&](uint32_t c) {
+        return static_cast<int>(static_cast<uint8_t>(d12[off12 + c * 2]) | (static_cast<uint8_t>(d12[off12 + c * 2 + 1]) << 8));
+      };
+      for (uint32_t i = 0; p12_ok && i < N; i += 2, p12 += 3) {
+        uint32_t a = (p12[0] << 4) | (p12[1] >> 4), b = ((p12[1] & 0xFU) << 8) | p12[2];
+        for (auto [c, v] : {std::pair<uint32_t, int>{a, pix[i]}, {b, pix[i + 1]}}) {
+          double sig = std::sqrt(36.0 + 0.45 * std::max(0, v - 512));
+          p12_ok &= c < n12 && std::abs(lin12(c) - v) <= 0.15 * sig + 1.0;
+        }
+      }
+      CHECK(codes_ok && lin_ok && p12_ok);
+    }
+  }
+
+  // De-band: a slow LOG7 gradient cut into steps gets smooth, a linear codec is left alone.
+  {
+    const uint32_t GW = 512, GH = 64;
+    std::vector<uint16_t> codes(GW * GH);
+    for (uint32_t y = 0; y < GH; ++y)
+      for (uint32_t x = 0; x < GW; ++x) codes[y * GW + x] = static_cast<uint16_t>(30 + x / 64);  // 8 steps
+    std::vector<uint8_t> g;
+    push_u32(g, 0x56523553U); push_u16(g, 1); push_u16(g, 64);
+    push_u32(g, GW); push_u32(g, GH); push_u16(g, 16); push_u16(g, 512);
+    g.push_back(0); g.push_back(7); g.push_back(0); g.push_back(0);
+    push_u32(g, 24000000U); push_u32(g, 0); push_u32(g, 0); push_u32(g, 1U << 3);
+    push_u64(g, 0); push_u32(g, 24); push_u32(g, 1); push_u32(g, 2400U);
+    push_u32(g, test_crc32(g.data(), 60));
+    auto pl = xblk_encode_codes(codes, GW, GH, 7);
+    std::vector<uint8_t> fh;
+    push_u32(fh, 0x52463553U); push_u32(fh, 0); push_u64(fh, 0);
+    push_u32(fh, static_cast<uint32_t>(pl.size())); push_u32(fh, 0);
+    push_u16(fh, 0); push_u16(fh, 0); push_u32(fh, test_crc32(fh.data(), 28));
+    g.insert(g.end(), fh.begin(), fh.end());
+    g.insert(g.end(), pl.begin(), pl.end());
+    fs::path gp = td.p / "RAW041.BIN";
+    std::ofstream(gp, std::ios::binary).write(reinterpret_cast<const char*>(g.data()), g.size());
+    auto gd = inspect_s5rv_clip_detailed(gp);
+    auto gf = gd.ok() ? decode_s5rv_frame_at(*gd, 0) : Result<std::vector<uint16_t>>(err("no clip"));
+    CHECK(gf.ok());
+    if (gf.ok()) {
+      auto smooth = *gf;
+      s5rv_deband(smooth.data(), 7, GW, GH);
+      auto smooth4 = *gf;
+      s5rv_deband(smooth4.data(), 7, GW, GH, 4);
+      CHECK(smooth4 == smooth);
+      auto max_step = [&](const std::vector<uint16_t>& v) {
+        int m = 0;
+        for (uint32_t x = 2; x < GW; x += 2) m = std::max(m, std::abs(int(v[32 * GW + x]) - int(v[32 * GW + x - 2])));
+        return m;
+      };
+      size_t distinct_before = std::set<uint16_t>(gf->begin(), gf->end()).size();
+      size_t distinct_after = std::set<uint16_t>(smooth.begin(), smooth.end()).size();
+      CHECK(max_step(smooth) * 3 < max_step(*gf));
+      CHECK(distinct_after > distinct_before * 8);
+      // every pixel stays inside its code's step (between the neighbouring codes' values)
+      bool inside = true;
+      for (size_t i = 0; i < smooth.size(); ++i) {
+        int v = smooth[i];
+        int code = 30 + int(i % GW) / 64;
+        int prev = code > 30 ? (*gf)[(i / GW) * GW + (code - 31) * 64] : 0;
+        int next = code < 37 ? (*gf)[(i / GW) * GW + (code - 29) * 64] : 65535;
+        inside &= v > prev && v < next;
+      }
+      CHECK(inside);
+      auto lin = *gf;
+      s5rv_deband(lin.data(), 2, GW, GH);
+      CHECK(lin == *gf);
+    }
+  }
+}
+
+static void test_harness_suite() {
+  // 1. Embedded test plan loads cleanly and validates 100% of patch variants, modes, and conflict orders.
+  const TestPlan& plan = builtin_test_plan();
+  CHECK(plan.schema == "lightbulb-test-plan-v1");
+  CHECK(plan.cases.size() >= 150);
+  auto errs = plan.validate(builtin_catalog(), builtin_modes());
+  CHECK(errs.empty());
+
+  const TestCaseDef* c_patch = plan.find("PE-PATCH-rec_cs6k-c1");
+  const TestCaseDef* c_other = plan.find("PE-PATCH-tdnr_alpha-c1");
+  const TestCaseDef* c_conf  = plan.find("INT-CONFLICT-6k_xpan240_48p-then-3k_og_60p");
+  CHECK(c_patch && c_other && c_conf);
+
+  TempDir td;
+  fs::path sess_path = td.p / "session.json";
+  BenchConditions cond;
+  cond.card_model = "TestCard V90 256GB";
+  cond.studio_version = "test";
+
+  // 2. Full progression on simulated camera (MockLink): auto-tagged Simulated, missing evidence cannot pass!
+  {
+    auto link = std::make_unique<MockLink>();
+    Camera cam(std::move(link), td.p / "bk1.json");
+    TestSession s = TestSession::create_new(plan, cond, EvidenceTier::Physical, sess_path);
+
+    // Before baseline verification, dependent cases are Blocked because camera_trust == Unknown.
+    CHECK(s.camera_trust == CameraTrust::Unknown);
+    CHECK(s.effective_outcome(*c_patch) == CaseOutcome::Blocked);
+
+    CHECK(s.verify_stock_baseline(cam, c_patch).ok());
+    CHECK(s.camera_trust == CameraTrust::VerifiedStock);
+    CHECK(s.tier == EvidenceTier::Simulated);  // MockLink forces Simulated tier!
+    CHECK(s.effective_outcome(*c_patch) == CaseOutcome::NotRun);
+
+    // Apply & live readback verification
+    CHECK(s.apply_case(cam, *c_patch).ok());
+    CHECK(s.camera_trust == CameraTrust::VerifiedPatched);
+    CHECK(s.state_for(*c_patch).readback_verified);
+
+    // Restore stock & verify live readback
+    CHECK(s.restore_stock(cam, c_patch).ok());
+    CHECK(s.camera_trust == CameraTrust::VerifiedStock);
+    CHECK(s.state_for(*c_patch).restored_verified);
+
+    // Missing clip evidence -> mark_pass MUST fail!
+    std::string why;
+    CHECK(!s.can_mark_pass(*c_patch, false, &why) && why.find("clip") != std::string::npos);
+    CHECK(!s.mark_pass(*c_patch, false).ok());
+
+    // Attach verified clip evidence, still missing manual checks -> mark_pass MUST fail!
+    ClipEvidence good_clip;
+    good_clip.filename = "P1000001.MOV";
+    good_clip.sha256 = "0123456789abcdef";
+    good_clip.probe_ran = true;
+    good_clip.probe_ok = true;
+    good_clip.full_decode_ran = true;
+    good_clip.full_decode_ok = true;
+    s.state_for(*c_patch).clips.push_back(good_clip);
+    CHECK(!s.can_mark_pass(*c_patch, true, &why) && why.find("manual") != std::string::npos);
+    CHECK(!s.mark_pass(*c_patch, true).ok());
+
+    // Complete all required manual checks -> mark_pass succeeds!
+    for (const auto& m : c_patch->required_manual_checks) {
+      s.set_manual_check(*c_patch, m, ManualCheckVal::Pass);
+    }
+    CHECK(s.mark_pass(*c_patch, true).ok());
+    CHECK(s.effective_outcome(*c_patch) == CaseOutcome::Pass);
+
+    // 3. Conflict interaction order test: guard rejects conflicting second mode while preserving first.
+    CHECK(s.apply_case(cam, *c_conf).ok());
+    CHECK(s.state_for(*c_conf).conflict_verified);
+    CHECK(s.restore_stock(cam, c_conf).ok());
+    for (const auto& m : c_conf->required_manual_checks) {
+      s.set_manual_check(*c_conf, m, ManualCheckVal::Pass);
+    }
+    CHECK(s.mark_pass(*c_conf, false).ok());
+
+    // 4. Crash / restart resume from per-step saved session JSON preserves every field!
+    auto resumed = TestSession::load(sess_path);
+    CHECK(resumed.ok());
+    CHECK(resumed->session_id == s.session_id);
+    CHECK(resumed->tier == EvidenceTier::Simulated);
+    CHECK(resumed->camera_trust == CameraTrust::VerifiedStock);
+    CHECK(resumed->conditions.card_model == "TestCard V90 256GB");
+    CHECK(resumed->effective_outcome(*c_patch) == CaseOutcome::Pass);
+    CHECK(resumed->effective_outcome(*c_conf) == CaseOutcome::Pass);
+
+    // 5. Export report & verify simulated passes NEVER qualify as physical verification!
+    fs::path runs_dir = td.p / "runs";
+    fs::path sim_rep = runs_dir / "sim_run.json";
+    CHECK(resumed->export_report(plan, sim_rep).ok());
+    auto pub_sim = load_public_test_status(plan, runs_dir);
+    CHECK(pub_sim[c_patch->id].status == "Experimental");
+    CHECK(pub_sim[c_patch->id].physical_passes == 0);
+
+    // Promote a genuine physical report -> status becomes Tested; physical failure surfaces explicitly!
+    TestSession phys = *resumed;
+    phys.tier = EvidenceTier::Physical;
+    phys.mark_fail(*c_other, "Observed banding on V90 card");
+    CHECK(phys.export_report(plan, runs_dir / "phys_run.json").ok());
+    auto pub_phys = load_public_test_status(plan, runs_dir);
+    CHECK(pub_phys[c_patch->id].status == "Tested");
+    CHECK(pub_phys[c_patch->id].physical_passes == 1);
+    CHECK(pub_phys[c_other->id].status == "Experimental (known failure)");
+    CHECK(pub_phys[c_other->id].physical_fails == 1);
+  }
+
+  // 6. Partial apply & failed restore via FaultLink -> camera_trust becomes Unknown, blocks dependent cases,
+  //    and recovery re-establishes stock baseline cleanly!
+  {
+    auto link = std::make_unique<FaultLink>();
+    FaultLink* raw = link.get();
+    Camera cam(std::move(link), td.p / "bk2.json");
+    TestSession s = TestSession::create_new(plan, cond, EvidenceTier::Physical, td.p / "sess_fault.json");
+    CHECK(s.verify_stock_baseline(cam, c_patch).ok());
+    CHECK(s.camera_trust == CameraTrust::VerifiedStock);
+
+    // Inject partial apply (drop write to 0x11DD08858): apply fails -> camera_trust == Unknown -> blocks other cases!
+    raw->ignore_write_va = 0x11DD08858;
+    CHECK(!s.apply_case(cam, *c_patch).ok());
+    CHECK(s.camera_trust == CameraTrust::Unknown);
+    CHECK(s.effective_outcome(*c_other) == CaseOutcome::Blocked);
+    CHECK(!s.apply_case(cam, *c_other).ok());  // refuses apply while Unknown!
+
+    // Clear fault & recover -> restores stock & unblocks queue!
+    raw->ignore_write_va = 0;
+    CHECK(s.run_recovery(cam).ok());
+    CHECK(s.camera_trust == CameraTrust::VerifiedStock);
+    CHECK(s.effective_outcome(*c_other) == CaseOutcome::NotRun);
+
+    // Apply cleanly, then inject restore failure -> camera_trust MUST stay Unknown (never trusts ACK)!
+    CHECK(s.apply_case(cam, *c_patch).ok());
+    raw->ignore_write_va = 0x11DD08858;
+    CHECK(!s.restore_stock(cam, c_patch).ok());
+    CHECK(s.camera_trust == CameraTrust::Unknown);
+    CHECK(s.effective_outcome(*c_other) == CaseOutcome::Blocked);
+
+    // Recover after fault clears -> verified stock restored!
+    raw->ignore_write_va = 0;
+    CHECK(s.run_recovery(cam).ok());
+    CHECK(s.camera_trust == CameraTrust::VerifiedStock);
+    CHECK(s.effective_outcome(*c_other) == CaseOutcome::NotRun);
+  }
+}
+
+// BRICE2 rows (S5RAW 2 since 2026-12-09): every predictor round-trips, a row carries its
+// predictor, and slices written before (BRICE, left prediction) still decode as they did.
+void test_s5raw2_brice2() {
+  s5r2_codec_init();
+  const uint32_t W = 200, H = 70;  // a tail block of 8 and a second slice of 6 rows
+  const size_t N = static_cast<size_t>(W) * H;
+  std::vector<uint16_t> raw16(N);
+  uint32_t seed = 12345;
+  for (uint32_t y = 0; y < H; ++y)
+    for (uint32_t x = 0; x < W; ++x) {
+      seed = seed * 1103515245U + 12345U;
+      const uint32_t base = 600U + ((x / 7U) * 97U + (y / 5U) * 211U) % 30000U;
+      raw16[y * W + x] = static_cast<uint16_t>(base + (seed >> 16) % 300U);
+    }
+  std::vector<uint8_t> buf(s5r2_codec_bound(S5RV_CODEC_S5R2_LL12, W, H));
+  std::vector<uint16_t> ref_std;
+  size_t sizes[3] = {0, 0, 0};
+  for (uint8_t pred : {uint8_t(S5R2_PRED_MED), uint8_t(S5R2_PRED_AVG), uint8_t(S5R2_PRED_LEFT)}) {
+    s5r2_set_encode_pred(pred);
+    CHECK(s5r2_encode_pred() == pred);
+    size_t n = s5r2_encode_rows(S5RV_CODEC_S5R2_LL12, 0, raw16.data(), W, 0, H, W * 2, buf.data(), buf.size(), nullptr, false);
+    sizes[pred] = n;
+    auto d = decode_s5rv_payload(10, buf.data(), n, W, H, 0);
+    bool exact = d.ok();
+    for (size_t i = 0; exact && i < N; ++i) exact = (*d)[i] == static_cast<uint16_t>(raw16[i] & 0xFFF0U);
+    CHECK(exact);
+    // Slice flags BRICE + BLK16; row 2 of the first slice names the predictor in its seed word.
+    std::vector<s5r2_slice_info_t> sl(4);
+    CHECK(s5r2_index_slices(buf.data(), n, H, sl.data(), sl.size()) == 2);
+    CHECK((sl[0].hdr.flags & S5R2_SLICE_FLAGS_BRICE2) == S5R2_SLICE_FLAGS_BRICE2);
+    const uint8_t* rows = buf.data() + sizeof(s5r2_slice_hdr_t);
+    size_t off = 0;
+    for (int r = 0; r < 2; ++r) off += 8U + (rows[off + 4] | (rows[off + 5] << 8) | (rows[off + 6] << 16));
+    CHECK(rows[off + 3] == pred);
+    // Lossy: the predictor changes the size, never the pixels.
+    size_t ns = s5r2_encode_rows(S5RV_CODEC_S5R2_STD, 0, raw16.data(), W, 0, H, W * 2, buf.data(), buf.size(), nullptr, false);
+    auto ds = decode_s5rv_payload(12, buf.data(), ns, W, H, 0);
+    CHECK(ds.ok());
+    if (ds.ok()) {
+      if (ref_std.empty()) ref_std = *ds;
+      else CHECK(*ds == ref_std);
+    }
+    // A damaged predictor field is refused, not misread.
+    if (pred == S5R2_PRED_MED) {
+      size_t n2 = s5r2_encode_rows(S5RV_CODEC_S5R2_LL12, 0, raw16.data(), W, 0, H, W * 2, buf.data(), buf.size(), nullptr, false);
+      buf[sizeof(s5r2_slice_hdr_t) + off + 3] = 3;
+      std::vector<uint16_t> out(N);
+      CHECK(s5r2_decode_frame(buf.data(), n2, out.data(), W, H) != 0);
+    }
+  }
+  s5r2_set_encode_pred(S5R2_PRED_MED);
+  CHECK(sizes[S5R2_PRED_MED] > 0 && sizes[S5R2_PRED_MED] < sizes[S5R2_PRED_LEFT]);
+
+  // BRICE slices from the encoder before BRICE2 (40x4 test frame): the same pixels as then.
+  static const uint8_t kLl12V1[] = {
+      0x53, 0x35, 0x53, 0x32, 0x04, 0x00, 0x00, 0x00, 0x0C, 0x40, 0xFF, 0x0F, 0x14, 0x01, 0x00, 0x00,
+      0x20, 0x30, 0x06, 0x00, 0x34, 0x00, 0x00, 0x00, 0x87, 0x0A, 0x00, 0x00, 0x93, 0x24, 0x49, 0x92,
+      0x24, 0x09, 0x00, 0x30, 0x18, 0x0C, 0x06, 0x83, 0xC1, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x83, 0xA1,
+      0xAA, 0xAA, 0xAA, 0xEA, 0xE0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0,
+      0xC0, 0xC0, 0xC0, 0xF0, 0x43, 0xE8, 0x90, 0x43, 0x0C, 0x31, 0xC4, 0x10, 0x43, 0x7B, 0xEE, 0x09,
+      0xD7, 0x80, 0x29, 0x00, 0x40, 0x00, 0x00, 0x00, 0xBA, 0x0B, 0x00, 0x00, 0xAB, 0x22, 0xAA, 0x88,
+      0x2A, 0x00, 0x00, 0x18, 0x6C, 0xB0, 0xC1, 0x06, 0x07, 0x12, 0x88, 0xC1, 0x06, 0x1B, 0x1C, 0x48,
+      0x20, 0x3E, 0xFB, 0x6C, 0x70, 0xBD, 0xBE, 0x6E, 0xF0, 0x40, 0x06, 0xD2, 0xE0, 0x06, 0x37, 0x78,
+      0x20, 0x03, 0x69, 0x70, 0x83, 0xFB, 0x1C, 0xE8, 0x81, 0x0C, 0xA4, 0xC1, 0x0D, 0x5E, 0x5F, 0x83,
+      0x07, 0x32, 0x90, 0x06, 0x37, 0xB8, 0xC1, 0x0D, 0x9E, 0x44, 0x00, 0x00, 0x8E, 0xE1, 0x4C, 0x00,
+      0x40, 0x00, 0x00, 0x00, 0xBA, 0x0B, 0x00, 0x00, 0xA3, 0xA2, 0xA2, 0xA2, 0xA2, 0x00, 0x00, 0x00,
+      0x50, 0xA2, 0x89, 0x02, 0x74, 0x68, 0x93, 0x38, 0x25, 0x7A, 0x28, 0x40, 0x87, 0x3E, 0x89, 0xD3,
+      0xA1, 0xDD, 0xDD, 0xFD, 0xD0, 0x00, 0x3D, 0xF4, 0xA1, 0x71, 0xFA, 0xE4, 0x43, 0x03, 0xF4, 0xD0,
+      0x87, 0xC6, 0xE9, 0x93, 0x0F, 0x0D, 0xD0, 0x43, 0x1F, 0xDA, 0xDD, 0x00, 0x7D, 0xF2, 0x93, 0x01,
+      0x7A, 0xE8, 0x43, 0x03, 0xF4, 0xC9, 0x00, 0x00, 0x45, 0x32, 0x70, 0x00, 0x30, 0x00, 0x00, 0x00,
+      0x86, 0x06, 0x00, 0x00, 0x93, 0x54, 0x52, 0x49, 0x25, 0x00, 0x3C, 0x4D, 0x53, 0x55, 0x4D, 0x53,
+      0x55, 0x4F, 0x33, 0x55, 0xCF, 0x03, 0x00, 0xF0, 0xFF, 0x8D, 0x8D, 0x55, 0x55, 0xF8, 0x8D, 0x53,
+      0x55, 0x8F, 0x8D, 0x55, 0x55, 0x8D, 0x8F, 0x8D, 0x53, 0x92, 0x4A, 0x5A, 0x3D, 0x4D, 0x55, 0x35,
+      0x4F, 0x05, 0x00, 0x00,
+  };
+  static const uint8_t kStdV1[] = {
+      0x53, 0x35, 0x53, 0x32, 0x04, 0x00, 0xE2, 0x04, 0x0A, 0x60, 0x91, 0x02, 0xE4, 0x00, 0x00, 0x00,
+      0x44, 0x00, 0x08, 0x00, 0x28, 0x00, 0x00, 0x00, 0x55, 0x07, 0x00, 0x00, 0x83, 0x48, 0x52, 0x55,
+      0x55, 0x00, 0x30, 0xD4, 0xD0, 0x78, 0x8E, 0xA9, 0x74, 0x8C, 0x29, 0x55, 0x55, 0xD5, 0x47, 0xC8,
+      0x10, 0x42, 0x04, 0x00, 0x00, 0x00, 0xCF, 0xBD, 0xFF, 0x81, 0x20, 0x47, 0xA3, 0xE1, 0x68, 0x34,
+      0x9F, 0x33, 0x00, 0x00, 0xB2, 0x10, 0x12, 0x00, 0x34, 0x00, 0x00, 0x00, 0x88, 0x08, 0x00, 0x00,
+      0xEB, 0xEA, 0x54, 0x03, 0x00, 0xC0, 0x29, 0x78, 0x0B, 0x6F, 0x1F, 0xDA, 0xD0, 0x43, 0xFF, 0xBC,
+      0x4A, 0x6A, 0x80, 0x57, 0xA7, 0xBA, 0x5A, 0x78, 0x3C, 0x91, 0xC7, 0x5E, 0x3A, 0xAA, 0x56, 0x13,
+      0x43, 0x9D, 0x79, 0xFD, 0x51, 0x48, 0x3F, 0xD5, 0xA5, 0x2E, 0xCB, 0x65, 0xD5, 0x30, 0x47, 0x6E,
+      0x07, 0x00, 0x00, 0x00, 0xE7, 0xB0, 0x17, 0x00, 0x34, 0x00, 0x00, 0x00, 0x88, 0x08, 0x00, 0x00,
+      0x6B, 0xAD, 0xB5, 0x02, 0x00, 0xB8, 0xA7, 0x1C, 0xC3, 0xA7, 0xFC, 0xE2, 0x97, 0x1C, 0xAB, 0x97,
+      0xFC, 0xCA, 0x7F, 0xD4, 0x5A, 0x6B, 0x5D, 0x4C, 0x1E, 0x52, 0xCC, 0x3E, 0x51, 0xEC, 0xBD, 0x31,
+      0x6C, 0x1E, 0x31, 0xAC, 0x9D, 0x11, 0xAC, 0xB5, 0x72, 0x37, 0xEC, 0x52, 0x57, 0x04, 0x5B, 0x27,
+      0x00, 0x00, 0x00, 0x00, 0x10, 0x11, 0x1C, 0x00, 0x24, 0x00, 0x00, 0x00, 0x64, 0x03, 0x00, 0x00,
+      0xDB, 0x66, 0x33, 0x05, 0xE8, 0xFF, 0x9C, 0xAF, 0xBD, 0xEF, 0x8D, 0xF0, 0x00, 0xE0, 0xFF, 0x87,
+      0x68, 0x5F, 0xA4, 0xE9, 0x58, 0x9A, 0x29, 0x69, 0x9A, 0xA9, 0x69, 0x52, 0xA3, 0xFE, 0xEF, 0xF3,
+      0x02, 0x00, 0x00, 0x00,
+  };
+  auto fnv = [](const std::vector<uint16_t>& v) {
+    uint32_t h = 2166136261U;
+    for (uint16_t p : v) { h = (h ^ (p & 0xFFU)) * 16777619U; h = (h ^ (p >> 8)) * 16777619U; }
+    return h;
+  };
+  std::vector<uint16_t> src(40 * 4);
+  for (uint32_t y = 0; y < 4; ++y)
+    for (uint32_t x = 0; x < 40; ++x)
+      src[y * 40 + x] = static_cast<uint16_t>(512U + ((x * 37U + y * 101U + ((x * y) % 13U) * 211U) * 29U) % 40000U);
+  auto d1 = decode_s5rv_payload(10, kLl12V1, sizeof kLl12V1, 40, 4, 0);
+  CHECK(d1.ok() && fnv(*d1) == 0xCF7FFA31U);
+  bool exact = d1.ok();
+  for (size_t i = 0; exact && i < src.size(); ++i) exact = (*d1)[i] == static_cast<uint16_t>(src[i] & 0xFFF0U);
+  CHECK(exact);
+  auto d2 = decode_s5rv_payload(12, kStdV1, sizeof kStdV1, 40, 4, 0);
+  CHECK(d2.ok() && fnv(*d2) == 0xDE4EF68CU);
+}
+
+void test_s5raw2_lj92_vdng() {
+  TempDir td;
+  constexpr uint32_t W = 128, H = 96;
+  const size_t N = static_cast<size_t>(W) * H;
+  std::vector<uint16_t> raw16(N);
+  uint32_t rng = 0xCAFEBABEU;
+  for (uint32_t y = 0; y < H; ++y) {
+    for (uint32_t x = 0; x < W; ++x) {
+      rng = rng * 1664525U + 1013904223U;
+      uint32_t v = 512U + ((x * 380U + y * 240U) % 58000U);
+      int32_t n = static_cast<int32_t>((rng >> 24) & 31U) - 16;
+      raw16[y * W + x] = static_cast<uint16_t>(std::clamp<int32_t>(static_cast<int32_t>(v) + n, 0, 65535));
+    }
+  }
+
+  // 1) LJ92 Lossless JPEG round-trip across 8, 10, 12, and 16 bits (incl. 16-bit -32768 edge!)
+  for (uint8_t prec : {uint8_t(8), uint8_t(10), uint8_t(12), uint8_t(16)}) {
+    std::vector<uint16_t> src(N);
+    uint32_t sh = 16U - prec;
+    for (size_t i = 0; i < N; ++i) src[i] = static_cast<uint16_t>(raw16[i] >> sh);
+    if (prec == 16) {
+      src[0] = 0;
+      src[2] = 32768;  // exercises diff == -32768 category 16!
+      src[4] = 65535;
+    }
+    auto enc = lj92_encode_bayer(src.data(), W, H, prec);
+    CHECK(enc.ok() && !enc->empty());
+    uint8_t got_prec = 0;
+    auto dec = lj92_decode_bayer(enc->data(), enc->size(), W, H, &got_prec);
+    CHECK(dec.ok() && got_prec == prec && *dec == src);
+  }
+
+  // 2) CinemaDNG LJ92 (TIFF Compression = 7) writer: verify tags & compression ratio
+  fs::path lj12_path = td.p / "test_lj12.dng";
+  fs::path u12_path  = td.p / "test_u12.dng";
+  CHECK(write_cinemadng_lj92(lj12_path, raw16.data(), W, H, 512, 0, 24, 1, 12).ok());
+  {
+    DngFrameParams fp;
+    fp.width = W; fp.height = H; fp.dng_bits = 12; fp.dng_lj92 = false;
+    auto u12 = build_cinemadng_frame(fp, raw16.data());
+    CHECK(u12.ok() && u12->size() == cinemadng_uncompressed_size(fp));
+    std::ofstream fo(u12_path, std::ios::binary);
+    fo.write(reinterpret_cast<const char*>(u12->data()), static_cast<std::streamsize>(u12->size()));
+  }
+  CHECK(fs::file_size(lj12_path) < fs::file_size(u12_path));
+  {
+    std::string d = read_file(lj12_path);
+    auto u16at = [&](size_t o) -> uint16_t {
+      return static_cast<uint16_t>(static_cast<uint8_t>(d[o]) | (static_cast<uint8_t>(d[o + 1]) << 8));
+    };
+    auto u32at = [&](size_t o) -> uint32_t {
+      return static_cast<uint32_t>(static_cast<uint8_t>(d[o])) |
+             (static_cast<uint32_t>(static_cast<uint8_t>(d[o + 1])) << 8) |
+             (static_cast<uint32_t>(static_cast<uint8_t>(d[o + 2])) << 16) |
+             (static_cast<uint32_t>(static_cast<uint8_t>(d[o + 3])) << 24);
+    };
+    uint32_t ifd = u32at(4);
+    uint16_t nt = u16at(ifd);
+    uint16_t comp = 0, bps = 0;
+    for (uint16_t t = 0; t < nt; ++t) {
+      uint16_t tag = u16at(ifd + 2 + t * 12);
+      if (tag == 258) bps  = u16at(ifd + 2 + t * 12 + 8);
+      if (tag == 259) comp = u16at(ifd + 2 + t * 12 + 8);
+    }
+    CHECK(bps == 12 && comp == 7);
+  }
+
+  // 3) S5RAW 2 codecs (LOSSLESS10, S5R2_LL12, S5R2_HQ/STD/CMP/V30) via Studio decoder
+  s5r2_codec_init();
+  std::vector<uint8_t> enc_buf(s5r2_codec_bound(S5RV_CODEC_S5R2_LL12, W, H));
+  {
+    size_t n10 = s5r2_encode_rows(S5RV_CODEC_LOSSLESS10, 0, raw16.data(), W, 0, H, W * 2, enc_buf.data(), enc_buf.size(), nullptr, false);
+    CHECK(n10 > 0);
+    auto d10 = decode_s5rv_payload(9, enc_buf.data(), n10, W, H, 0);
+    CHECK(d10.ok() && d10->size() == N);
+    bool exact10 = d10.ok();
+    for (size_t i = 0; exact10 && i < N; ++i)
+      if ((*d10)[i] != static_cast<uint16_t>((raw16[i] >> 6) << 6)) exact10 = false;
+    CHECK(exact10);
+
+    size_t n12 = s5r2_encode_rows(S5RV_CODEC_S5R2_LL12, 0, raw16.data(), W, 0, H, W * 2, enc_buf.data(), enc_buf.size(), nullptr, false);
+    auto d12 = decode_s5rv_payload(10, enc_buf.data(), n12, W, H, 0);
+    CHECK(d12.ok() && d12->size() == N);
+    bool exact12 = d12.ok();
+    for (size_t i = 0; exact12 && i < N; ++i)
+      if ((*d12)[i] != static_cast<uint16_t>((raw16[i] >> 4) << 4)) exact12 = false;
+    CHECK(exact12);
+
+    size_t prev_sz = n12;
+    for (uint8_t cid : {uint8_t(11), uint8_t(12), uint8_t(13), uint8_t(14)}) {
+      size_t nl = s5r2_encode_rows(static_cast<s5rv_codec_t>(cid), 0, raw16.data(), W, 0, H, W * 2, enc_buf.data(), enc_buf.size(), nullptr, false);
+      auto dl = decode_s5rv_payload(cid, enc_buf.data(), nl, W, H, 0);
+      CHECK(nl > 0 && dl.ok() && dl->size() == N && nl <= prev_sz);
+      prev_sz = nl;
+    }
+
+    // Long Rice codes: a block whose whole residual sits in one sample can have a unary run
+    // of 33 zeros, more than one decoder refill guarantees (RAW118 frame 183). Mixed with
+    // noise blocks every bit alignment occurs; LL12 is exact, so it must round-trip.
+    {
+      const uint32_t LW = 512, LH = 256;
+      std::vector<uint16_t> lr(size_t(LW) * LH);
+      uint32_t rs = 12345;
+      auto rnd = [&] { rs = rs * 1103515245u + 12345u; return (rs >> 16) & 0x7FFF; };
+      for (uint32_t y = 0; y < LH; ++y) {
+        int32_t c[2] = {600, 600};
+        for (uint32_t x = 0; x < LW; x += 16) {
+          const bool step = rnd() % 3 != 0;
+          const uint32_t at = x + 2 * (rnd() % 8);
+          for (uint32_t i = x; i < x + 16; ++i) {
+            int32_t& ch = c[i & 1];
+            if (step) {
+              if (i == at) ch += (rnd() & 1) ? 17 : -17;  // -17: z = 33 at k = 0, a 33-zero run
+            } else {
+              ch += int32_t(rnd() % 7) - 3;
+            }
+            ch = std::clamp(ch, 300, 3800);
+            lr[size_t(y) * LW + i] = uint16_t(ch << 4);
+          }
+        }
+      }
+      std::vector<uint8_t> lbuf(s5r2_codec_bound(S5RV_CODEC_S5R2_LL12, LW, LH));
+      size_t ln = s5r2_encode_rows(S5RV_CODEC_S5R2_LL12, 0, lr.data(), LW, 0, LH, LW * 2, lbuf.data(), lbuf.size(), nullptr, false);
+      auto ld = decode_s5rv_payload(10, lbuf.data(), ln, LW, LH, 0);
+      CHECK(ln > 0 && ld.ok());
+      CHECK(ld.ok() && *ld == lr);
+    }
+
+    // Noise model v3: a frame at its own k (AUTO) reports it, decodes to its bins' middles,
+    // de-bands inside its bins, and gives every frame the same uncompressed DNG size.
+    std::vector<uint16_t> enc3(S5R2_V3_LUT_SIZE), rec3(S5R2_V3_MAX_CODES), lo3(S5R2_V3_MAX_CODES);
+    for (uint16_t k : {uint16_t(1250), uint16_t(2800)}) {
+      size_t nl = s5r2_encode_rows(S5RV_CODEC_S5R2_STD, k, raw16.data(), W, 0, H, W * 2, enc_buf.data(), enc_buf.size(), nullptr, false);
+      uint32_t curve = 0;
+      auto dl = decode_s5rv_payload(12, enc_buf.data(), nl, W, H, 0, &curve);
+      CHECK(dl.ok() && curve == (12U | (uint32_t(k) << 8) | kS5rvCurveV3));
+      const uint32_t nc = s5r2_build_v3_lut(k, enc3.data(), rec3.data(), lo3.data(), nullptr);
+      bool mid_ok = dl.ok() && nc > 100;
+      for (size_t i = 0; mid_ok && i < N; ++i) mid_ok = (*dl)[i] == rec3[enc3[s5r2_v3_index(raw16[i])]];
+      CHECK(mid_ok);
+      CHECK(s5rv_white_level(curve) == rec3[enc3[s5r2_v3_index(3999U << 4)]]);
+      if (dl.ok()) {
+        std::vector<uint16_t> db = *dl;
+        s5rv_deband(db.data(), curve, W, H);
+        bool inside = true;
+        for (size_t i = 0; inside && i < N; ++i) inside = enc3[s5r2_v3_index(db[i])] == enc3[s5r2_v3_index((*dl)[i])];
+        CHECK(inside);
+        if (k == 2800) {
+          // A gentle, noise-free ramp in the shadows shows 2.8 sigma steps, and de-band smooths them.
+          std::vector<uint16_t> ramp(N);
+          for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) ramp[y * W + x] = static_cast<uint16_t>(600U + x * 3U);
+          size_t nr = s5r2_encode_rows(S5RV_CODEC_S5R2_STD, k, ramp.data(), W, 0, H, W * 2, enc_buf.data(), enc_buf.size(), nullptr, false);
+          uint32_t rc = 0;
+          auto dr = decode_s5rv_payload(12, enc_buf.data(), nr, W, H, 0, &rc);
+          CHECK(dr.ok());
+          if (dr.ok()) {
+            std::vector<uint16_t> sm = *dr;
+            s5rv_deband(sm.data(), rc, W, H);
+            bool in_bins = true;
+            for (size_t i = 0; in_bins && i < N; ++i) in_bins = enc3[s5r2_v3_index(sm[i])] == enc3[s5r2_v3_index((*dr)[i])];
+            CHECK(sm != *dr && in_bins);
+          }
+        }
+        DngFrameParams fp;
+        fp.width = W; fp.height = H; fp.dng_bits = 12; fp.codec_id = curve; fp.debanded = true;
+        auto u12 = build_cinemadng_frame(fp, db.data());
+        DngFrameParams fp0 = fp;
+        fp0.codec_id = 12;  // Virtual DNG sizes a frame before decoding it, from the codec alone
+        CHECK(u12.ok() && u12->size() == cinemadng_uncompressed_size(fp0));
+      }
+    }
+
+    // ISO noise models: Lightbulb's ISO setting picks sigma^2 = 25 + ISO/4000 * (v - 512); every
+    // slice names it, decodes to that model's bins, and Studio keys bins, white level, export
+    // depth and the clip's ISO by it.
+    {
+      CHECK(s5r2_iso_model_of(640) == 12 && s5r2_iso_of_model(12) == 640);
+      CHECK(s5r2_iso_model_of(4000) == 20 && s5r2_iso_of_model(20) == 4000);
+      CHECK(s5r2_iso_model_of(700) == 12 && s5r2_iso_model_of(0) == 0 && s5r2_iso_of_model(0) == 0);
+      CHECK(s5r2_iso_model_of(1000000U) == S5R2_ISO_STEPS && s5r2_iso_of_model(S5R2_ISO_STEPS + 1) == 0);
+      std::vector<uint16_t> e(S5R2_V3_LUT_SIZE), r(S5R2_V3_MAX_CODES), l(S5R2_V3_MAX_CODES);
+      // Every model's codes fit, even ISO 50 at k 0.5 (its step widens until they do), and the
+      // last code reaches the top of the range.
+      bool fit = true;
+      for (uint32_t m = 0; m <= S5R2_ISO_STEPS; ++m) {
+        uint8_t cb = 0;
+        uint32_t n = s5r2_build_model_lut(static_cast<uint8_t>(m), 500, e.data(), r.data(), l.data(), &cb);
+        fit = fit && n >= 2 && n <= S5R2_V3_MAX_CODES && cb <= 12 && e[S5R2_V3_LUT_SIZE - 1] == n - 1;
+      }
+      CHECK(fit);
+      // Bins are k x the model's sigma wide (ISO 640 and 4000 at k 1.25, 20000 above black).
+      for (uint8_t m : {uint8_t(12), uint8_t(20)}) {
+        (void)s5r2_build_model_lut(m, 1250, e.data(), r.data(), l.data(), nullptr);
+        uint32_t c = e[s5r2_v3_index(20512U)];
+        double width = static_cast<double>(l[c + 1] - l[c]);
+        double sigma = std::sqrt(25.0 + 20000.0 * s5r2_iso_of_model(m) / 4000.0);
+        CHECK(std::abs(width - 1.25 * sigma) <= 5.0);
+      }
+
+      s5r2_set_encode_noise_model(12);
+      CHECK(s5r2_encode_noise_model() == 12);
+      size_t ni = s5r2_encode_rows(S5RV_CODEC_S5R2_STD, 1250, raw16.data(), W, 0, H, W * 2, enc_buf.data(), enc_buf.size(), nullptr, false);
+      std::vector<uint8_t> iso_frame(enc_buf.begin(), enc_buf.begin() + static_cast<std::ptrdiff_t>(ni));
+      s5r2_set_encode_noise_model(0);  // the decoder must not depend on the encoder's tables
+      std::vector<s5r2_slice_info_t> sl(128);
+      int ns = s5r2_index_slices(iso_frame.data(), iso_frame.size(), H, sl.data(), sl.size());
+      bool named = ns > 0;
+      for (int i = 0; named && i < ns; ++i)
+        named = (sl[i].hdr.flags & S5R2_SLICE_FLAG_NOISE_ISO) && !(sl[i].hdr.flags & S5R2_SLICE_FLAG_NOISE_V3) &&
+                sl[i].noise_model == 12 && sl[i].hdr.k_x1000 == 1250;
+      CHECK(named);
+      const uint32_t want_curve = 12U | (1250U << 8) | kS5rvCurveV3 | (12U << kS5rvCurveModelShift);
+      (void)s5r2_build_model_lut(12, 1250, e.data(), r.data(), l.data(), nullptr);
+      auto exact = [&](const std::vector<uint8_t>& f, uint32_t want, const std::vector<uint16_t>& ee,
+                       const std::vector<uint16_t>& rr) {
+        uint32_t curve = 0;
+        auto d = decode_s5rv_payload(12, f.data(), f.size(), W, H, 0, &curve);
+        bool ok = d.ok() && curve == want;
+        for (size_t i = 0; ok && i < N; ++i) ok = (*d)[i] == rr[ee[s5r2_v3_index(raw16[i])]];
+        return ok;
+      };
+      CHECK(exact(iso_frame, want_curve, e, r));
+      CHECK(s5rv_curve_noise_model(want_curve) == 12);
+      CHECK(s5rv_white_level(want_curve) == r[e[s5r2_v3_index(3999U << 4)]]);
+      // A model v3 frame between two ISO frames decodes with its own bins (per-thread table cache).
+      size_t n3 = s5r2_encode_rows(S5RV_CODEC_S5R2_STD, 1250, raw16.data(), W, 0, H, W * 2, enc_buf.data(), enc_buf.size(), nullptr, false);
+      std::vector<uint8_t> v3_frame(enc_buf.begin(), enc_buf.begin() + static_cast<std::ptrdiff_t>(n3));
+      std::vector<uint16_t> e3(S5R2_V3_LUT_SIZE), r3(S5R2_V3_MAX_CODES);
+      (void)s5r2_build_v3_lut(1250, e3.data(), r3.data(), nullptr, nullptr);
+      CHECK(exact(v3_frame, 12U | (1250U << 8) | kS5rvCurveV3, e3, r3));
+      CHECK(exact(iso_frame, want_curve, e, r));
+      CHECK(v3_frame.size() + static_cast<size_t>(ns) * S5R2_SLICE_EXT_BYTES != iso_frame.size());  // other bins
+      // De-band keeps every pixel inside its ISO-model bin.
+      uint32_t ic = 0;
+      auto di = decode_s5rv_payload(12, iso_frame.data(), iso_frame.size(), W, H, 0, &ic);
+      if (di.ok()) {
+        std::vector<uint16_t> db = *di;
+        s5rv_deband(db.data(), ic, W, H);
+        bool inside = true;
+        for (size_t i = 0; inside && i < N; ++i) inside = e[s5r2_v3_index(db[i])] == e[s5r2_v3_index((*di)[i])];
+        CHECK(inside);
+        // The export depth has the same table size for every model (Virtual DNG sizes from the codec).
+        for (uint8_t bits : {uint8_t(12), uint8_t(10)}) {
+          DngFrameParams fp;
+          fp.width = W; fp.height = H; fp.dng_bits = bits; fp.dng_lj92 = false; fp.codec_id = ic; fp.debanded = true;
+          if (bits == 10) fp.dng_lj92 = true;
+          auto dng = build_cinemadng_frame(fp, db.data());
+          CHECK(dng.ok());
+          if (bits == 12) {
+            DngFrameParams fp0 = fp;
+            fp0.codec_id = 12;
+            CHECK(dng.ok() && dng->size() == cinemadng_uncompressed_size(fp0));
+          }
+        }
+      }
+      // A slice naming no model, or one past the series, is refused.
+      std::vector<uint8_t> bad = iso_frame;
+      bad[16] = 0;
+      CHECK(!decode_s5rv_payload(12, bad.data(), bad.size(), W, H).ok());
+      bad[16] = static_cast<uint8_t>(S5R2_ISO_STEPS + 1);
+      CHECK(!decode_s5rv_payload(12, bad.data(), bad.size(), W, H).ok());
+
+      // A clip of ISO frames: inspection reports ISO 640, and Virtual DNG writes it (EXIF and
+      // TIFF/EP) with a file size that matches what it serves.
+      auto pu16 = [](std::vector<uint8_t>& b, uint16_t v) { b.push_back(uint8_t(v & 0xFF)); b.push_back(uint8_t(v >> 8)); };
+      auto pu32 = [](std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i))); };
+      auto pu64 = [](std::vector<uint8_t>& b, uint64_t v) { for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i))); };
+      auto crc = [](const uint8_t* p, size_t len) {
+        uint32_t c = 0xFFFFFFFFU;
+        for (size_t i = 0; i < len; ++i) { c ^= p[i]; for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320U & -(c & 1U)); }
+        return ~c;
+      };
+      std::vector<uint8_t> bin;
+      pu32(bin, 0x56523553U); pu16(bin, 1); pu16(bin, 64);
+      pu32(bin, W); pu32(bin, H); pu16(bin, 16); pu16(bin, 512);
+      bin.push_back(0); bin.push_back(12); bin.push_back(0); bin.push_back(0);  // codec 12 = S5R2_STD
+      pu32(bin, 24000000U); pu32(bin, 0x300U); pu32(bin, 0x200U); pu32(bin, 0U);
+      pu64(bin, 100000ULL); pu32(bin, 24); pu32(bin, 1); pu32(bin, 2400U);
+      pu32(bin, crc(bin.data(), 60));
+      for (uint32_t fi = 0; fi < 2; ++fi) {
+        std::vector<uint8_t> fh;
+        pu32(fh, 0x52463553U); pu32(fh, fi); pu64(fh, 100000ULL + fi * 1000000ULL);
+        pu32(fh, static_cast<uint32_t>(iso_frame.size())); pu32(fh, 0);
+        pu16(fh, 500); pu16(fh, 0);
+        pu32(fh, crc(fh.data(), 28));
+        bin.insert(bin.end(), fh.begin(), fh.end());
+        bin.insert(bin.end(), iso_frame.begin(), iso_frame.end());
+      }
+      fs::path idir = td.p / "isocard" / "DATA";
+      fs::create_directories(idir);
+      {
+        std::ofstream fo(idir / "RAW098.BIN", std::ios::binary);
+        fo.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+      }
+      auto idet = inspect_s5rv_clip_detailed(idir / "RAW098.BIN");
+      CHECK(idet.ok() && idet->iso == 640 && idet->frames.size() == 2);
+      VirtualDngFs ivfs;
+      VirtualDngOptions ivo;
+      ivo.dng_bits = 12; ivo.dng_lj92 = false;
+      CHECK(ivfs.open(td.p / "isocard", ivo).ok());
+      auto ist = ivfs.stat("/RAW098/RAW098_000000.dng");
+      std::vector<uint8_t> idng(ist.exists ? ist.size : 0);
+      size_t igot = 0;
+      while (igot < idng.size()) {
+        int rr = ivfs.read("/RAW098/RAW098_000000.dng", igot, idng.data() + igot, idng.size() - igot);
+        if (rr <= 0) break;
+        igot += static_cast<size_t>(rr);
+      }
+      CHECK(ist.exists && igot == idng.size() && igot > 0);
+      uint16_t iso_tag = 0;
+      if (igot > 8) {
+        auto g16 = [&](size_t o) { return static_cast<uint16_t>(idng[o] | (idng[o + 1] << 8)); };
+        uint32_t ifd = idng[4] | (idng[5] << 8) | (idng[6] << 16) | (uint32_t(idng[7]) << 24);
+        uint16_t nt = g16(ifd);
+        for (uint16_t t = 0; t < nt; ++t)
+          if (g16(ifd + 2 + t * 12) == 34855) iso_tag = g16(ifd + 2 + t * 12 + 8);
+      }
+      CHECK(iso_tag == 640);
+    }
+  }
+
+  // 4) VirtualDngFs end-to-end on a LOSSLESS10 S5RV .BIN clip (both uncompressed O(1) and LJ92 modes!)
+  {
+    auto push_u16 = [](std::vector<uint8_t>& b, uint16_t v) {
+      b.push_back(uint8_t(v & 0xFF)); b.push_back(uint8_t(v >> 8));
+    };
+    auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+      for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i)));
+    };
+    auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+      for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i)));
+    };
+    auto crc32_local = [](const uint8_t* p, size_t l) -> uint32_t {
+      uint32_t c = 0xFFFFFFFFU;
+      for (size_t i = 0; i < l; ++i) {
+        c ^= p[i];
+        for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320U & -(c & 1U));
+      }
+      return ~c;
+    };
+
+    size_t pay_len = s5r2_encode_rows(S5RV_CODEC_LOSSLESS10, 0, raw16.data(), W, 0, H, W * 2,
+                                      enc_buf.data(), enc_buf.size(), nullptr, false);
+    std::vector<uint8_t> bin;
+    push_u32(bin, 0x56523553U); push_u16(bin, 1); push_u16(bin, 64);
+    push_u32(bin, W); push_u32(bin, H); push_u16(bin, 16); push_u16(bin, 512);
+    bin.push_back(0); bin.push_back(9); bin.push_back(0); bin.push_back(0);  // codec 9 = LOSSLESS10
+    push_u32(bin, 24000000U); push_u32(bin, 0x300U); push_u32(bin, 0x200U); push_u32(bin, 4U);  // audio flag
+    push_u64(bin, 100000ULL); push_u32(bin, 24); push_u32(bin, 1); push_u32(bin, 2400U);
+    push_u32(bin, crc32_local(bin.data(), 60));
+
+    // 2 video frames + 1 audio chunk
+    for (uint32_t fi = 0; fi < 2; ++fi) {
+      std::vector<uint8_t> fh;
+      push_u32(fh, 0x52463553U); push_u32(fh, fi); push_u64(fh, 100000ULL + fi * 1000000ULL);
+      push_u32(fh, static_cast<uint32_t>(pay_len)); push_u32(fh, 0);
+      push_u16(fh, 500); push_u16(fh, 0);
+      push_u32(fh, crc32_local(fh.data(), 28));
+      bin.insert(bin.end(), fh.begin(), fh.end());
+      bin.insert(bin.end(), enc_buf.begin(), enc_buf.begin() + static_cast<std::ptrdiff_t>(pay_len));
+    }
+    std::vector<uint8_t> ah;
+    push_u32(ah, 0x55413553U); push_u32(ah, 0); push_u64(ah, 100000ULL);
+    push_u32(ah, 4096U); push_u32(ah, 0U); push_u16(ah, 1024U); push_u16(ah, 0U);
+    push_u32(ah, crc32_local(ah.data(), 28));
+    bin.insert(bin.end(), ah.begin(), ah.end());
+    bin.insert(bin.end(), 4096U, 0x11);
+
+    fs::path vsrc = td.p / "card" / "DATA";
+    fs::create_directories(vsrc);
+    {
+      std::ofstream fo(vsrc / "RAW099.BIN", std::ios::binary);
+      fo.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+
+    // Mode A: 12-bit uncompressed (O(1) stat)
+    VirtualDngFs vfs;
+    VirtualDngOptions vo;
+    vo.dng_bits = 12; vo.dng_lj92 = false;
+    CHECK(vfs.open(td.p / "card", vo).ok() && vfs.clip_count() == 1);
+    auto root_ents = vfs.readdir("/");
+    CHECK(root_ents.size() == 1 && root_ents[0] == "RAW099");
+    auto st0 = vfs.stat("/RAW099/RAW099_000000.dng");
+    CHECK(st0.exists && !st0.is_dir && st0.size > 0);
+    // Partial chunked reads just like FUSE kernel does
+    std::vector<uint8_t> full_dng(st0.size);
+    size_t got = 0;
+    while (got < full_dng.size()) {
+      int r = vfs.read("/RAW099/RAW099_000000.dng", got, full_dng.data() + got, std::min<size_t>(4096, full_dng.size() - got));
+      CHECK(r > 0);
+      if (r <= 0) break;
+      got += static_cast<size_t>(r);
+    }
+    CHECK(got == full_dng.size() && full_dng[0] == 'I' && full_dng[1] == 'I');
+    // Broadcast WAV check (bext chunk present!)
+    auto wst = vfs.stat("/RAW099/RAW099.wav");
+    CHECK(wst.exists && wst.size > 650);
+    std::vector<uint8_t> whdr(64);
+    CHECK(vfs.read("/RAW099/RAW099.wav", 0, whdr.data(), whdr.size()) == 64);
+    CHECK(std::memcmp(whdr.data(), "RIFF", 4) == 0 && std::memcmp(whdr.data() + 12, "bext", 4) == 0);
+
+    // Mode B: 10-bit LJ92 compressed virtual DNG
+    VirtualDngFs vfs_lj;
+    VirtualDngOptions vo_lj;
+    vo_lj.dng_bits = 10; vo_lj.dng_lj92 = true;
+    CHECK(vfs_lj.open(td.p / "card", vo_lj).ok());
+    auto st_lj = vfs_lj.stat("/RAW099/RAW099_000000.dng");
+    CHECK(st_lj.exists && st_lj.size > 200 && st_lj.size < st0.size);
+
+    // Mode C: anti-alias keeps the O(1) sizes (only the pixels change) and reads back whole
+    VirtualDngFs vfs_aa;
+    VirtualDngOptions vo_aa;
+    vo_aa.dng_bits = 12; vo_aa.dng_lj92 = false; vo_aa.antialias = kAntiAliasLight;
+    CHECK(vfs_aa.open(td.p / "card", vo_aa).ok());
+    auto st_aa = vfs_aa.stat("/RAW099/RAW099_000000.dng");
+    CHECK(st_aa.exists && st_aa.size == st0.size);
+    std::vector<uint8_t> aa_dng(st_aa.size);
+    size_t aa_got = 0;
+    while (aa_got < aa_dng.size()) {
+      int r = vfs_aa.read("/RAW099/RAW099_000000.dng", aa_got, aa_dng.data() + aa_got, aa_dng.size() - aa_got);
+      if (r <= 0) break;
+      aa_got += static_cast<size_t>(r);
+    }
+    CHECK(aa_got == aa_dng.size() && aa_dng[0] == 'I');
+  }
+}
+
+// A card driver left over from a pulled card (more drivers than mounts) is found; one with a
+// mount of its own is not.
+void test_stale_card_driver() {
+#if defined(__linux__) && !defined(__ANDROID__)
+  const std::string dev = "/dev/lb-test-card-" + std::to_string(::getpid());
+  CHECK(lb::platform::stale_card_driver(dev, 0) == 0);
+  // a process named mount.exfat with the device among its arguments, and no mount of it
+  pid_t pid = ::fork();
+  if (pid == 0) {
+    ::setpgid(0, 0);
+    ::execlp("sh", "mount.exfat", "-c", "sleep 20; :", dev.c_str(), static_cast<char*>(nullptr));
+    ::_exit(127);
+  }
+  bool found = false;
+  for (int i = 0; i < 50 && !found; ++i) {
+    found = lb::platform::stale_card_driver(dev, 0) == pid;
+    if (!found) ::usleep(20000);
+  }
+  CHECK(found);
+  CHECK(lb::platform::stale_card_driver(dev, 3600) == 0);  // too young to call stale
+  CHECK(lb::platform::stale_card_driver(dev + "x", 0) == 0);
+  ::kill(-pid, SIGKILL);  // the fake driver and its sleep
+  int st = 0;
+  ::waitpid(pid, &st, 0);
+  for (int i = 0; i < 50 && lb::platform::stale_card_driver(dev, 0) != 0; ++i) ::usleep(20000);
+  CHECK(lb::platform::stale_card_driver(dev, 0) == 0);
+#endif
+}
+
+// Anti-alias: false colour from detail above the Bayer limit goes, flat noise and clipped
+// highlights stay as recorded, every CFA phase.
+void test_antialias() {
+  const uint32_t W = 256, H = 128;
+  const uint16_t black = 512;
+  std::mt19937 rng(7);
+  auto noisy = [&](double v) {
+    std::normal_distribution<double> nd(0.0, std::sqrt(36.0 + 0.45 * std::max(0.0, v - black)));
+    return static_cast<uint16_t>(std::clamp(std::lround(v + nd(rng)), 0L, 65535L));
+  };
+  // grey (equal raw R, G, B) diagonal grating just under the full-resolution limit: a Bayer
+  // sensor without a low-pass filter turns it into false colour
+  auto grating = [&](uint8_t phase, std::vector<uint16_t>& px) {
+    (void)phase;
+    px.resize(static_cast<size_t>(W) * H);
+    const double f = 0.40, ang = 0.35;
+    for (uint32_t y = 0; y < H; ++y)
+      for (uint32_t x = 0; x < W; ++x)
+        px[static_cast<size_t>(y) * W + x] = noisy(black + 6000.0 +
+            4000.0 * std::sin(2 * 3.14159265358979 * f * (x * std::cos(ang) + y * std::sin(ang))));
+  };
+  // bilinear demosaic false colour: mean |R - G| + |B - G| inside the frame
+  auto false_colour = [&](const std::vector<uint16_t>& px, uint8_t phase) {
+    const int ox = phase & 1, oy = (phase >> 1) & 1;
+    auto v = [&](int x, int y) { return static_cast<double>(px[static_cast<size_t>(y) * W + x]) - black; };
+    auto colour = [&](int x, int y) { int cx = (x + ox) & 1, cy = (y + oy) & 1; return cx == cy ? (cx ? 2 : 0) : 1; };
+    double sum = 0; int n = 0;
+    for (int y = 8; y < static_cast<int>(H) - 8; ++y)
+      for (int x = 8; x < static_cast<int>(W) - 8; ++x) {
+        double acc[3] = {0, 0, 0}, wsum[3] = {0, 0, 0};
+        for (int dy = -1; dy <= 1; ++dy)
+          for (int dx = -1; dx <= 1; ++dx) {
+            const int c = colour(x + dx, y + dy);
+            const double w = (dx ? 1 : 2) * (dy ? 1 : 2);
+            acc[c] += w * v(x + dx, y + dy); wsum[c] += w;
+          }
+        const double r = acc[0] / wsum[0], g = acc[1] / wsum[1], b = acc[2] / wsum[2];
+        sum += std::fabs(r - g) + std::fabs(b - g); ++n;
+      }
+    return sum / n;
+  };
+  for (uint8_t phase = 0; phase < 4; ++phase) {
+    std::vector<uint16_t> px;
+    grating(phase, px);
+    const double before = false_colour(px, phase);
+    auto light = px, strong = px;
+    s5rv_antialias(light.data(), S5RV_CODEC_LOSSLESS10, W, H, black, phase, kAntiAliasLight, 2);
+    s5rv_antialias(strong.data(), S5RV_CODEC_LOSSLESS10, W, H, black, phase, kAntiAliasStrong, 1);
+    const double fl = false_colour(light, phase), fs = false_colour(strong, phase);
+    std::printf("    anti-alias phase %u: false colour %.0f -> light %.0f, strong %.0f\n",
+                static_cast<unsigned>(phase), before, fl, fs);
+    CHECK(fl < 0.6 * before);
+    CHECK(fs < fl);
+  }
+  {  // flat noise: as recorded
+    std::vector<uint16_t> px(static_cast<size_t>(W) * H);
+    for (auto& p : px) p = noisy(black + 3000.0);
+    auto out = px;
+    s5rv_antialias(out.data(), S5RV_CODEC_LOSSLESS10, W, H, black, 0, kAntiAliasStrong, 3);
+    size_t changed = 0;
+    for (size_t i = 0; i < px.size(); ++i) changed += out[i] != px[i];
+    std::printf("    anti-alias flat noise: %.2f%% of pixels changed\n", 100.0 * changed / px.size());
+    CHECK(changed < px.size() / 50);
+  }
+  {  // clipped highlights and their surroundings stay
+    std::vector<uint16_t> px;
+    grating(0, px);
+    const uint16_t white = s5rv_white_level(S5RV_CODEC_LOSSLESS10);
+    for (uint32_t y = 40; y < 60; ++y)
+      for (uint32_t x = 100; x < 140; ++x) px[static_cast<size_t>(y) * W + x] = white;
+    auto out = px;
+    s5rv_antialias(out.data(), S5RV_CODEC_LOSSLESS10, W, H, black, 0, kAntiAliasStrong, 2);
+    bool kept = true, changed_far = false;
+    for (uint32_t y = 34; y < 66; ++y)
+      for (uint32_t x = 94; x < 146; ++x) kept &= out[static_cast<size_t>(y) * W + x] == px[static_cast<size_t>(y) * W + x];
+    for (uint32_t x = 0; x < 60; ++x) changed_far |= out[80 * W + x] != px[80 * W + x];
+    CHECK(kept);
+    CHECK(changed_far);
+    bool in_range = true;
+    for (size_t i = 0; i < out.size(); ++i) in_range &= out[i] <= white;
+    CHECK(in_range);
+  }
+  {  // off and tiny frames are left alone
+    std::vector<uint16_t> px;
+    grating(0, px);
+    auto out = px;
+    s5rv_antialias(out.data(), S5RV_CODEC_LOSSLESS10, W, H, black, 0, kAntiAliasOff, 2);
+    CHECK(out == px);
+    CHECK(std::string(antialias_name(kAntiAliasLight)) == "light");
+  }
+}
+
+void test_display_file_name() {
+  CHECK(lb::display_file_name("82DF-5E33%3ADATA%2FRAW006.BIN") == "RAW006.BIN");
+  CHECK(lb::display_file_name("primary%3ADownload%2FRAW001.BIN") == "RAW001.BIN");
+  CHECK(lb::display_file_name("RAW002.BIN") == "RAW002.BIN");
+  CHECK(lb::display_file_name("RAW%20003.BIN") == "RAW 003.BIN");
+  CHECK(lb::display_file_name("RAW004%2") == "RAW004%2");
+  CHECK(lb::display_file_name("50%") == "50%");
+}
+
 static void test_settings_language() {
   Settings def;
 #ifdef _WIN32
@@ -1322,8 +2951,10 @@ static void test_settings_language() {
 
 int main() {
   struct { const char* name; void (*fn)(); } tests[] = {
+      {"settings language default and persistence", test_settings_language},
       {"activity log file and job details", test_log_and_jobs},
       {"sha256", test_sha256},
+      {"clip display names", test_display_file_name},
       {"updates from GitHub", test_updates},
       {"catalog", test_catalog},
       {"guardrails", test_guardrails},
@@ -1349,7 +2980,14 @@ int main() {
       {"native USB: op 0x75 only when op 0x48 reads are off", test_native_link_no48},
       {"native USB: a lost reply does not restart a block write", test_write_block_resumes},
       {"commit program read back once per USB session", test_commit_program_once_per_session},
-      {"settings language default and persistence", test_settings_language},
+      {"export folder name template and _2 suffix", test_export_folder_name},
+      {"direct RAW CinemaDNG 1.4 & SD speed benchmark", test_raw_dng},
+      {"RAW calibration, cross-block DPCM, 8/12-bit DNG, de-band", test_raw_calibration},
+      {"S5RAW2 10b/12b/lossy codecs, LJ92 CinemaDNG & VirtualDngFs", test_s5raw2_lj92_vdng},
+      {"S5RAW2 BRICE2 predictors and BRICE clips from before", test_s5raw2_brice2},
+      {"anti-alias (false colour, flat noise, clipped highlights, CFA phases)", test_antialias},
+      {"leftover card driver after a pulled card", test_stale_card_driver},
+      {"bench test harness (plan, faults, recovery, resume, evidence)", test_harness_suite},
   };
   for (auto& t : tests) {
     int before = g_fail;

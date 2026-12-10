@@ -25,6 +25,9 @@ struct ModeEntry {
 // ProRes lists already contain theirs, so those modes only add to the whitelists.
 enum { kRowsListNtsc, kRowsWhiteNtsc, kRowsListPal, kRowsWhitePal, kRowsList24, kRowsWhite24, kMenuTables };
 using MenuRows = std::array<std::vector<uint16_t>, kMenuTables>;
+// A row of a copied stock list that gets a new word while the mode is on. The 4:2:2 twin of an entry a
+// mode adds shows the same text but keeps its stock size, and records a green picture.
+struct MenuSwap { int table; uint32_t offset, word; };
 
 struct RecMode {
   std::string id, name, desc, sensor, stock_impact;
@@ -32,6 +35,7 @@ struct RecMode {
   std::vector<ModeEntry> entries;
   bool tested = false;
   MenuRows rows;                               // entries added to the camera's menu tables
+  std::vector<MenuSwap> swaps;                 // stock list rows pointed at the mode's own entry
   std::vector<std::pair<int, uint32_t>> ops;   // cell index -> value
 };
 
@@ -55,6 +59,7 @@ struct ModeConflict { std::string winner, loser; bool hard; };
 struct ModeMerge {
   std::map<int, uint32_t> cells;  // cell index -> value
   MenuRows rows;
+  std::vector<MenuSwap> swaps;
   std::vector<ModeConflict> conflicts;
 };
 using ModeSet = std::set<std::string>;

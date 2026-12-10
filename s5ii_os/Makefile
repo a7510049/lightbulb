@@ -49,9 +49,13 @@ HOST_COMMON_FLAGS := \
 KERN_SRCS := \
     runtime/lantern_libc.c \
     kernel/kern_disp.c \
+    kernel/kern_disp_own.c \
     kernel/kern_input.c \
     kernel/kern_broker.c \
     kernel/kern_instruments.c \
+    kernel/kern_raw_codec.c \
+    kernel/s5raw2_codec.c \
+    kernel/kern_raw_rec.c \
     kernel/kern_recipe.c \
     kernel/kern_scan.c \
     kernel/kern_patches.c \
@@ -63,7 +67,9 @@ KERN_SRCS := \
     modules/mod_inspector.c \
     modules/mod_doom.c \
     modules/mod_settings.c \
-    modules/mod_patches.c
+    modules/mod_patches.c \
+    modules/mod_raw.c \
+    modules/mod_dprobe.c
 
 A64_KERN_OBJS := \
     $(BUILD)/a64/crt0.o \
@@ -83,7 +89,7 @@ HOST_DOOM_ISOLATED_OBJS := \
     $(BUILD)/host_dg/s5ii_sound.o \
     $(patsubst %.c,$(BUILD)/host_dg/%.o,$(DOOM_SRCS))
 
-.PHONY: all clean audit test hil scan-test prores-patch verify-patch s5raw-test b15-test
+.PHONY: all clean audit test hil scan-test prores-patch verify-patch s5raw-test b15-test lxdump-test memsnap-test
 
 all: $(BUILD)/lantern_loader_payload.bin $(BUILD)/lantern_btn_boot_stub.bin $(BUILD)/BULB.TXT $(BUILD)/lantern_host_test audit test hil
 
@@ -104,6 +110,12 @@ verify-patch: prores-patch
 
 s5raw-test:
 	$(PYTHON) tools/s5raw_container.py --selftest
+
+lxdump-test:
+	$(PYTHON) tools/lxdump_check.py --selftest
+
+memsnap-test:
+	$(PYTHON) -I tools/memsnap_diff.py --selftest
 
 b15-test:
 	$(PYTHON) tools/test_b15_video_nr_diff.py
@@ -133,6 +145,9 @@ $(BUILD)/a64/lantern_libc.o: runtime/lantern_libc.c include/*.h | $(BUILD)/a64
 $(BUILD)/a64/kern_disp.o: kernel/kern_disp.c include/*.h | $(BUILD)/a64
 	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
 
+$(BUILD)/a64/kern_disp_own.o: kernel/kern_disp_own.c include/*.h | $(BUILD)/a64
+	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
+
 $(BUILD)/a64/kern_input.o: kernel/kern_input.c include/*.h $(BUILD)/lantern_btn_boot_stub.h | $(BUILD)/a64
 	$(CLANG) $(A64_KERN_CFLAGS) -I$(BUILD) -c $< -o $@
 
@@ -140,6 +155,15 @@ $(BUILD)/a64/kern_broker.o: kernel/kern_broker.c include/*.h | $(BUILD)/a64
 	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
 
 $(BUILD)/a64/kern_instruments.o: kernel/kern_instruments.c include/*.h | $(BUILD)/a64
+	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
+
+$(BUILD)/a64/kern_raw_codec.o: kernel/kern_raw_codec.c include/*.h | $(BUILD)/a64
+	$(CLANG) $(A64_KERN_CFLAGS) -O3 -mcpu=cortex-a53 -c $< -o $@
+
+$(BUILD)/a64/s5raw2_codec.o: kernel/s5raw2_codec.c include/*.h | $(BUILD)/a64
+	$(CLANG) $(A64_KERN_CFLAGS) -O3 -mcpu=cortex-a53 -c $< -o $@
+
+$(BUILD)/a64/kern_raw_rec.o: kernel/kern_raw_rec.c include/*.h | $(BUILD)/a64
 	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
 
 $(BUILD)/a64/kern_recipe.o: kernel/kern_recipe.c include/*.h | $(BUILD)/a64
@@ -178,6 +202,12 @@ $(BUILD)/a64/mod_settings.o: modules/mod_settings.c include/*.h | $(BUILD)/a64
 $(BUILD)/a64/mod_patches.o: modules/mod_patches.c include/*.h | $(BUILD)/a64
 	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
 
+$(BUILD)/a64/mod_raw.o: modules/mod_raw.c include/*.h | $(BUILD)/a64
+	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
+
+$(BUILD)/a64/mod_dprobe.o: modules/mod_dprobe.c include/*.h | $(BUILD)/a64
+	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
+
 # --- AArch64 Isolated Doom Objects ---
 $(BUILD)/a64_dg/w_file_lantern.o: modules/w_file_lantern.c include/*.h | $(BUILD)/a64_dg
 	$(CLANG) $(A64_DOOM_CFLAGS) -c $< -o $@.tmp
@@ -208,6 +238,9 @@ $(BUILD)/host/lantern_libc.o: runtime/lantern_libc.c include/*.h | $(BUILD)/host
 $(BUILD)/host/kern_disp.o: kernel/kern_disp.c include/*.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
 
+$(BUILD)/host/kern_disp_own.o: kernel/kern_disp_own.c include/*.h | $(BUILD)/host
+	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
+
 $(BUILD)/host/kern_input.o: kernel/kern_input.c include/*.h $(BUILD)/lantern_btn_boot_stub.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -I$(BUILD) -c $< -o $@
 
@@ -215,6 +248,15 @@ $(BUILD)/host/kern_broker.o: kernel/kern_broker.c include/*.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
 
 $(BUILD)/host/kern_instruments.o: kernel/kern_instruments.c include/*.h | $(BUILD)/host
+	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
+
+$(BUILD)/host/kern_raw_codec.o: kernel/kern_raw_codec.c include/*.h | $(BUILD)/host
+	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
+
+$(BUILD)/host/s5raw2_codec.o: kernel/s5raw2_codec.c include/*.h | $(BUILD)/host
+	$(CLANG) $(HOST_COMMON_FLAGS) -O3 -c $< -o $@
+
+$(BUILD)/host/kern_raw_rec.o: kernel/kern_raw_rec.c include/*.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
 
 $(BUILD)/host/kern_recipe.o: kernel/kern_recipe.c include/*.h | $(BUILD)/host
@@ -251,6 +293,12 @@ $(BUILD)/host/mod_settings.o: modules/mod_settings.c include/*.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
 
 $(BUILD)/host/mod_patches.o: modules/mod_patches.c include/*.h | $(BUILD)/host
+	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
+
+$(BUILD)/host/mod_raw.o: modules/mod_raw.c include/*.h | $(BUILD)/host
+	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
+
+$(BUILD)/host/mod_dprobe.o: modules/mod_dprobe.c include/*.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
 
 $(BUILD)/host/lantern_host_test.o: host_test/lantern_host_test.c include/*.h | $(BUILD)/host

@@ -212,6 +212,15 @@ int kern_modes_apply(uint32_t mask)
             }
             if (mt->list) { wr32(a, 0xFFFFU); wr32(a + 4U, 0U); wr32(a + 8U, 0U); wr32(a + 12U, 0U); }
             else          { wr32(a, 0xFFFFFFFFU); }
+            /* 4:2:2 twins of an added entry show its text but keep their stock size: point their rows at
+             * the added entry, so the list can't offer a picture that records green. */
+            for (uint32_t m = 0; m < N_MODES; m++) {
+                if (!(mask & (1U << m))) continue;
+                for (uint32_t k = 0; k < k_modes[m].swap_count; k++) {
+                    const kmode_swap_t *sw = &k_mode_swaps[k_modes[m].swap_start + k];
+                    if (sw->table == t && sw->off < mt->bytes) wr32(mt->ring + sw->off, sw->word);
+                }
+            }
         }
         for (uint32_t k = 0; k < 2U && mt->ptr[k]; k++) wr32(mt->ptr[k], moved ? mt->ring : mt->stock);
     }

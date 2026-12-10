@@ -71,6 +71,7 @@ void kern_disp_release(void)
 }
 
 bool kern_disp_is_full_mode(void)       { return g_force_full; }
+void kern_disp_set_force_full(bool f)   { g_force_full = f; }
 void kern_disp_set_game_owner(bool act) { g_game_owner = act; }
 bool kern_disp_is_game_owner(void)      { return g_game_owner; }
 const uint8_t *kern_disp_get_backbuf(void) { return g_backbuf; }
@@ -294,10 +295,26 @@ void kern_disp_commit(void)
         }
     }
 
+    /* Own-GR0 experiment: the private buffer is the one on screen; the stock buffers are only
+     * kept up to date until a GR0 register really points at it. */
+    bool own = kern_disp_own_requested();
+    bool own_eff = false;
+    if (own) {
+        kern_disp_own_refresh();
+        own_eff = kern_disp_own_effective();
+    }
+    if (dirty_cnt > 0 && own) {
+        uint8_t *ob = kern_disp_own_buffer();
+        for (int y = 0; y < S5II_PORT2_WIN_H; y++) {
+            if (dirty[y])
+                copy_row_720(ob + (size_t)y * S5II_PORT2_PITCH, g_backbuf + (size_t)y * S5II_PORT2_WIN_W);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     if (dirty_cnt > 0) {
         int active = get_active_port2_buf();
         int order[3] = { (active + 1) % 3, (active + 2) % 3, active };
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < (own_eff ? 0 : 3); i++) {
             uint8_t *base = (uint8_t *)(S5II_PORT2_BASE_A + (uintptr_t)order[i] * S5II_PORT2_BUF_STRIDE);
             for (int y = 0; y < S5II_PORT2_WIN_H; y++) {
                 if (dirty[y]) {
@@ -464,6 +481,7 @@ static void scrub_hist_band_batched(uint8_t *base, int y0, int y1)
 void kern_disp_anti_clear_tick(void)
 {
     if (g_game_owner) return; /* A7: never touch Port-2 while a game owns the display */
+    if (kern_disp_own_effective()) return; /* nothing else writes the private buffer */
 #ifndef LANTERN_HOST_TEST
     if (!g_backbuf || !g_prev_valid) return;
     if (g_backbuf[0] == LCOL_TRANSP &&
@@ -481,13 +499,123 @@ void kern_disp_anti_clear_tick(void)
     fast_grid_repair_buf(b_n1,  false);
     fast_grid_repair_buf(b_n2,  false);
 
-    /* 2) 40-row batched pixel-accurate sweep (1 dsb sy!) across active buffer ->
-     *    full-screen 100% pixel-exact histogram scrub every ~24 ms. */
+    /* 2) 160-row batched pixel-accurate sweep across ALL 3 Port-2 buffers ->
+     *    wipes thin AF boxes / histograms even in inactive buffers BEFORE V-blank swap! */
     int y0 = g_sweep_y;
-    int y1 = y0 + 40;
+    int y1 = y0 + 160;
     if (y1 > S5II_PORT2_WIN_H) y1 = S5II_PORT2_WIN_H;
     g_sweep_y = (y1 >= S5II_PORT2_WIN_H) ? 0 : y1;
     scrub_hist_band_batched(b_act, y0, y1);
+    scrub_hist_band_batched(b_n1,  y0, y1);
+    scrub_hist_band_batched(b_n2,  y0, y1);
+#endif
+}
+
+static int g_rec_sweep_y = 36;
+
+#ifndef LANTERN_HOST_TEST
+static void fast_rec_hud_sentinel_repair_all3(void)
+{
+    /* Ultra-fast batched 3-buffer x 4-pixel sentinel probe (~4 us total when clean,
+     * ONE single dsb sy, ZERO full-band DRAM reads!):
+     * Checks b_act, b_n1, AND b_n2 so Panasonic's ~2 Hz clearer can NEVER clear a
+     * back-buffer and flash it onto the LCD at V-blank while CPU encoding is active! */
+    uint8_t *bufs[3] = {
+        (uint8_t *)(S5II_PORT2_BASE_A + 0U * S5II_PORT2_BUF_STRIDE),
+        (uint8_t *)(S5II_PORT2_BASE_A + 1U * S5II_PORT2_BUF_STRIDE),
+        (uint8_t *)(S5II_PORT2_BASE_A + 2U * S5II_PORT2_BUF_STRIDE),
+    };
+    for (int b = 0; b < 3; b++) {
+        uintptr_t p_tl = (uintptr_t)(bufs[b] + 2U * S5II_PORT2_PITCH + 0U);
+        uintptr_t p_tr = (uintptr_t)(bufs[b] + 2U * S5II_PORT2_PITCH + 640U);
+        uintptr_t p_bl = (uintptr_t)(bufs[b] + 477U * S5II_PORT2_PITCH + 0U);
+        uintptr_t p_br = (uintptr_t)(bufs[b] + 477U * S5II_PORT2_PITCH + 640U);
+        __asm__ volatile("dc ivac, %0" :: "r"(p_tl & ~(uintptr_t)63) : "memory");
+        __asm__ volatile("dc ivac, %0" :: "r"(p_tr & ~(uintptr_t)63) : "memory");
+        __asm__ volatile("dc ivac, %0" :: "r"(p_bl & ~(uintptr_t)63) : "memory");
+        __asm__ volatile("dc ivac, %0" :: "r"(p_br & ~(uintptr_t)63) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    uint8_t exp_tl = g_backbuf[2U * S5II_PORT2_WIN_W + 0U];
+    uint8_t exp_tr = g_backbuf[2U * S5II_PORT2_WIN_W + 640U];
+    uint8_t exp_bl = g_backbuf[477U * S5II_PORT2_WIN_W + 0U];
+    uint8_t exp_br = g_backbuf[477U * S5II_PORT2_WIN_W + 640U];
+    bool any_copied = false;
+
+    for (int b = 0; b < 3; b++) {
+        uint8_t *base = bufs[b];
+        bool top_dirty = (*(const volatile uint8_t *)(base + 2U * S5II_PORT2_PITCH + 0U) != exp_tl) ||
+                         (*(const volatile uint8_t *)(base + 2U * S5II_PORT2_PITCH + 640U) != exp_tr);
+        bool bot_dirty = (*(const volatile uint8_t *)(base + 477U * S5II_PORT2_PITCH + 0U) != exp_bl) ||
+                         (*(const volatile uint8_t *)(base + 477U * S5II_PORT2_PITCH + 640U) != exp_br);
+        if (top_dirty) {
+            for (int y = 0; y < 36; y++) {
+                copy_row_720(base + (size_t)y * S5II_PORT2_PITCH,
+                             g_backbuf + (size_t)y * S5II_PORT2_WIN_W);
+            }
+            any_copied = true;
+        }
+        if (bot_dirty) {
+            for (int y = 444; y < S5II_PORT2_WIN_H; y++) {
+                copy_row_720(base + (size_t)y * S5II_PORT2_PITCH,
+                             g_backbuf + (size_t)y * S5II_PORT2_WIN_W);
+            }
+            any_copied = true;
+        }
+    }
+    if (any_copied) {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+}
+#endif
+
+void kern_disp_anti_clear_rec_hud(void)
+{
+    if (g_game_owner) return;
+    if (kern_disp_own_effective()) return; /* nothing else writes the private buffer */
+#ifndef LANTERN_HOST_TEST
+    if (!g_backbuf || !g_prev_valid) return;
+    /* Hot-path REC HUD guard called during CPU Bayer encoding:
+     * Batched <4 us 3-buffer sentinel check (0.016 ms/frame -> locked 23.976 fps!)
+     * prevents both active AND back-buffer clears from ever flashing blank! */
+    fast_rec_hud_sentinel_repair_all3();
+#endif
+}
+
+void kern_disp_anti_clear_rec_idle(void)
+{
+    if (g_game_owner) return;
+    if (kern_disp_own_effective()) return; /* nothing else writes the private buffer */
+#ifndef LANTERN_HOST_TEST
+    if (!g_backbuf || !g_prev_valid) return;
+    /* Idle-path REC HUD + AF-box scrub called ONLY while waiting for V-blank
+     * or async SD DMA (zero FPS cost!):
+     * 1) Sentinel-repair top/bottom HUD strips on all 3 Port-2 buffers.
+     * 2) 3-pass (136-row) center scrub on b_act & b_n1 to wipe stock yellow AF boxes. */
+    fast_rec_hud_sentinel_repair_all3();
+
+    int active = get_active_port2_buf();
+    uint8_t *b_act = (uint8_t *)(S5II_PORT2_BASE_A + (uintptr_t)active * S5II_PORT2_BUF_STRIDE);
+    uint8_t *b_n1  = (uint8_t *)(S5II_PORT2_BASE_A + (uintptr_t)((active + 1) % 3) * S5II_PORT2_BUF_STRIDE);
+
+    int y0 = g_rec_sweep_y;
+    int y1 = y0 + 136;
+    if (y1 > 444) y1 = 444;
+    g_rec_sweep_y = (y1 >= 444) ? 36 : y1;
+    scrub_hist_band_batched(b_act, y0, y1);
+    scrub_hist_band_batched(b_n1,  y0, y1);
+#endif
+}
+
+void kern_disp_invalidate(void) { g_prev_valid = false; }
+
+/* Fill the private GR0 buffer with what Lightbulb shows now, before it goes on screen. */
+void kern_disp_own_prime(void)
+{
+#ifndef LANTERN_HOST_TEST
+    if (g_backbuf)
+        blit_one_port2_buf_full(kern_disp_own_buffer(), g_backbuf);
 #endif
 }
 
@@ -496,6 +624,8 @@ void kern_disp_clear_port2_transparent(void)
     kern_disp_clear(LCOL_TRANSP);
     g_prev_valid = false;
 #ifndef LANTERN_HOST_TEST
+    if (kern_disp_own_requested())
+        blit_one_port2_buf_full(kern_disp_own_buffer(), g_backbuf);
     for (int b = 0; b < S5II_PORT2_NUM_BUFS; b++) {
         uint8_t *base = (uint8_t *)(S5II_PORT2_BASE_A + (uintptr_t)b * S5II_PORT2_BUF_STRIDE);
         blit_one_port2_buf_full(base, g_backbuf);

@@ -108,6 +108,7 @@ uint32_t catalog_id(const ModeCatalog& cat) {
     for (auto& [i, v] : m.ops) { mix(uint32_t(cat.cells[i].addr)); mix(v); }
     for (int t = 0; t < kMenuTables; ++t)
       for (auto q : m.rows[t]) mix(uint32_t(t) << 16 | q);
+    for (auto& sw : m.swaps) { mix(uint32_t(sw.table) << 16 | sw.offset); mix(sw.word); }
   }
   return h;
 }
@@ -241,6 +242,9 @@ Result<int> Camera::set_modes(const ModeSet& ids, const Selections& patches, boo
       if (t.ui) { add(0xFFFF); add(0); add(0); add(0); }
       else add(0xFFFFFFFF);
       if (a > t.limit) return err("Too many recording modes for the camera menu");
+      // After the copy (the stub copies before it writes): 4:2:2 twins point at the mode's entry.
+      for (auto& sw : merged.swaps)
+        if (sw.table == int(ti) && sw.offset < t.bytes) writes.push_back({t.ring + sw.offset, sw.word, false});
     }
     for (auto p : t.ptrs) {
       writes.push_back({p, uint32_t(target), false});

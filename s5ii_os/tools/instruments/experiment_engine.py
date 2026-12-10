@@ -22,7 +22,7 @@ import json
 from typing import Any
 
 CANONICAL_SCHEMA = "lightbulb-manifest-v0.4"
-OS_VERSION = "Lightbulb OS v1.6.2"
+OS_VERSION = "Lightbulb OS v1.8"
 BODY_ID = "DC-S5M2 (MC8223)"
 FW_ID = "MC8223-FW3.7"
 CNTVCT_HZ = 24000000

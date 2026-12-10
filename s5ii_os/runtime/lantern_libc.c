@@ -102,6 +102,7 @@ static volatile uint8_t *g_log_buf = NULL;
 static size_t            g_log_cap = 0;
 static uint32_t          g_log_pos = 0;
 static bool              g_log_full = false;
+static uint64_t          g_log_total = 0; /* bytes logged since boot (the buffer holds the newest) */
 static uint64_t          g_log_t0   = 0;  /* CNTVCT at libc init: log lines carry ms since then */
 
 static lantern_jmp_buf  *g_exit_jmp  = NULL;
@@ -175,6 +176,7 @@ void lantern_libc_init(uintptr_t kheap_base, size_t kheap_size,
     g_log_cap  = log_size;
     g_log_pos  = 0;
     g_log_full = false;
+    g_log_total = 0;
     g_log_t0   = lantern_cntvct();
     if (g_log_buf && g_log_cap > 0)
         g_log_buf[0] = 0;
@@ -197,27 +199,72 @@ void lantern_doom_arena_reset(void)
 
 uint32_t lantern_doom_arena_peak(void) { return g_doom_arena.peak; }
 uint32_t lantern_log_length(void)      { return g_log_pos; }
+const char *lantern_log_text(void)     { return (const char *)g_log_buf; }
 void lantern_set_exit_jmp(lantern_jmp_buf *env) { g_exit_jmp = env; }
 int  lantern_last_exit_code(void)      { return g_exit_code; }
 
 #define LOG_FULL_NOTE "\n[log full: later lines were dropped]\n"
 
+/* The log memory is uncached (status-page readers see it live), so it is only
+ * ever touched byte by byte through a volatile pointer. When it is full the
+ * older half is dropped from RAM (the kernel copies the log to the card as it
+ * goes, see kern_log_flush_sd), so the newest lines are always kept. */
+static void log_drop_older_half(void)
+{
+    size_t from = g_log_pos / 2U;
+    while (from < g_log_pos && g_log_buf[from] != '\n') from++;
+    if (from < g_log_pos) from++;
+    size_t n = g_log_pos - from;
+    for (size_t i = 0; i < n; i++) g_log_buf[i] = g_log_buf[from + i];
+    g_log_pos = (uint32_t)n;
+    g_log_buf[g_log_pos] = 0;
+}
+
 static void log_putc(char c)
 {
     if (!g_log_buf || g_log_cap < 2 || g_log_full)
         return;
+    if (g_log_cap >= 1024U) {
+        if (g_log_pos + 2U >= g_log_cap) log_drop_older_half();
+        g_log_buf[g_log_pos++] = (uint8_t)c;
+        g_log_buf[g_log_pos]   = 0;
+        g_log_total++;
+        return;
+    }
     size_t reserve = (g_log_cap > 128U) ? sizeof(LOG_FULL_NOTE) : 0U;
     if (g_log_pos + 1 + reserve < g_log_cap) {
         g_log_buf[g_log_pos++] = (uint8_t)c;
         g_log_buf[g_log_pos]   = 0;
+        g_log_total++;
         return;
     }
-    /* Say so once, instead of cutting the log off without a trace. */
+    /* Tiny buffers: say so once, instead of cutting the log off without a trace. */
     g_log_full = true;
     for (const char *m = LOG_FULL_NOTE; reserve && *m && g_log_pos + 1 < g_log_cap; m++) {
         g_log_buf[g_log_pos++] = (uint8_t)*m;
         g_log_buf[g_log_pos]   = 0;
     }
+}
+
+uint64_t lantern_log_total(void) { return g_log_total; }
+
+size_t lantern_log_copy_since(uint64_t from, char *dst, size_t cap, uint64_t *skipped)
+{
+    if (skipped) *skipped = 0;
+    if (!g_log_buf || !dst || cap == 0U) return 0U;
+    uint64_t total = g_log_total;
+    uint32_t pos   = g_log_pos;
+    uint64_t base  = (total >= pos) ? total - pos : 0ULL; /* total offset of g_log_buf[0] */
+    if (from < base) {
+        if (skipped) *skipped = base - from;
+        from = base;
+    }
+    if (from >= total) return 0U;
+    size_t n = (size_t)(total - from);
+    if (n > cap) n = cap;
+    size_t off = (size_t)(from - base);
+    for (size_t i = 0; i < n; i++) dst[i] = (char)g_log_buf[off + i];
+    return n;
 }
 
 /* ---------- Memory & string functions ---------- */
@@ -983,6 +1030,17 @@ uint32_t lantern_kheap_used(void) { return g_host_kheap_used; }
 void lantern_doom_arena_reset(void) {}
 uint32_t lantern_doom_arena_peak(void) { return 16U * 1024U * 1024U; }
 uint32_t lantern_log_length(void) { return g_host_log_len; }
+const char *lantern_log_text(void) { return g_host_log; }
+uint64_t lantern_log_total(void) { return g_host_log_len; }
+size_t lantern_log_copy_since(uint64_t from, char *dst, size_t cap, uint64_t *skipped)
+{
+    if (skipped) *skipped = 0;
+    if (!dst || cap == 0U || from >= g_host_log_len) return 0U;
+    size_t n = (size_t)(g_host_log_len - from);
+    if (n > cap) n = cap;
+    memcpy(dst, g_host_log + from, n);
+    return n;
+}
 void lantern_set_exit_jmp(lantern_jmp_buf *env) { g_host_exit_jmp = env; }
 int  lantern_last_exit_code(void) { return g_host_exit_code; }
 

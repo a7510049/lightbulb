@@ -18,12 +18,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT.parent / "s5ii_os/tools"))
 import mode_lab as ml  # noqa: E402
 
-# No sensor timing exists for these (the camera falls back to 59.94p timing): not offered.
-BROKEN = ["3k_og_hfr"]
+# Not offered: 3k_og_hfr has no sensor timing (falls back to 59.94p); 6k_xpan_48p and 6k_xpan_60p
+# are the old 12%-stretched modes replaced by 6k_xpan240_* (2.40:1) and 6k_xpan83_* (full width 8:3).
+BROKEN = ["3k_og_hfr", "6k_xpan_48p", "6k_xpan_60p"]
 # Listed first, in this order. Keep the order even when a mode leaves TESTED.
-FIRST = ["full_height_48p", "6k_xpan_60p", "3k_og_60p", "3k_og_48p", "ff_12bit_48p", "2k_og_120p"]
+FIRST = ["full_height_48p", "6k_xpan240_48p", "6k_xpan83_48p", "3k_og_60p", "3k_og_48p", "ff_12bit_48p", "2k_og_120p"]
 # Recorded cleanly on the camera.
-TESTED = {"full_height_48p", "3k_og_60p", "3k_og_48p", "ff_12bit_48p", "2k_og_120p"}
+TESTED = {"6k_xpan240_48p", "6k_xpan83_48p", "3k_og_60p", "3k_og_48p", "ff_12bit_48p", "2k_og_120p", "3k_scope_hfr", "3k_scope_hfr_3p"}
 NAMES = {
     "full_height_48p": "Full height 4:3",
     "6k_xpan_60p": "6K XPan, 50/60p",
@@ -34,22 +35,33 @@ NAMES = {
     "sensor_xpan_48p": "XPan sensor baseline, 48p",
     "6k_xpan_48p": "6K XPan, 48p",
     "6k_xpan_24p": "6K XPan, 24p",
+    "6k_xpan240_48p": "6K XPan 2.40:1 crop, 48p",
+    "6k_xpan240_60p": "6K XPan 2.40:1 crop, 50/60p",
+    "6k_xpan83_48p": "6K XPan full width 8:3, 48p",
+    "6k_xpan83_60p": "6K XPan full width 8:3, 50/60p",
     "3k_og_24p": "3K Open Gate, 24p",
     "3k_scope_hfr": "3K CinemaScope, 100/120p",
+    "3k_scope_hfr_3p": "3K CinemaScope, 100/120p, 3 pipes",
     "3k_ultra_hfr": "3K UltraScope, 100/120p",
     "2k_og_60p": "2K Open Gate, 50/60p",
 }
 NOTES = {
     "full_height_48p": "Tested at 48p: full sensor height 4:3. An 8-pixel strip in the middle is still there (x=1280 to 1287): it repeats the picture 32 pixels to its right, and the right half sits 8 pixels too far right.",
-    "6k_xpan_60p": "At 59.94p it recorded a few seconds, then the camera asked to be switched off and on. Probably too many pixels per second: 6064x2360 at 59.94p is about 17% more than stock 6K 30p. 50p stays below that; not tested yet.",
+    "6k_xpan_60p": "The picture is 12% too tall: the camera squeezes a 2.70:1 sensor area into the 2.40:1 file. The 2.40:1 crop and full width 8:3 modes fix that. At 59.94p it recorded a few seconds, then the camera asked to be switched off and on. Probably too many pixels per second: 6064x2360 at 59.94p is about 17% more than stock 6K 30p. 50p stays below that; not tested yet.",
     "3k_og_60p": "Tested at 59.94p: clean full-sensor 3:2. Live view looks stretched; the recording is not.",
     "3k_og_48p": "Tested at 48p: clean full-sensor 3:2. Live view looks stretched; the recording is not.",
     "ff_12bit_48p": "Tested at 48p (H.265 4:2:0).",
     "2k_og_120p": "Tested at 119.88p. Live view looks stretched; the recording is not. 100p now has sensor timing, not tested yet.",
     "sensor_xpan_48p": "Only the sensor readout changes, for comparing.",
-    "3k_scope_hfr": "Changed after a test where the screen went black after 2 s: now uses the stock 100/120p sensor mode. Not tested again yet.",
+    "3k_scope_hfr": "Tested at 119.88p: full 2880x1152 picture at about 150 Mbps, and it plays back cleanly on the camera. On a computer it needs hardware decoding: VLC without it falls behind and smears. 100p not tested yet.",
     "3k_ultra_hfr": "Same fix as 3K CinemaScope. Not tested yet.",
+    "3k_scope_hfr_3p": "Tested at 119.88p: full 2880x1152 picture at about 150 Mbps, spread over 3 encoder pipes like stock 4K 60p, so each pipe has more time per frame than in 3K CinemaScope. On a computer it needs hardware decoding: VLC without it falls behind and smears. 100p not tested yet.",
     "6k_xpan_24p": "24p sensor timing was missing and is added now.",
+    "6k_xpan_48p": "The picture is 12% too tall: the camera squeezes a 2.70:1 sensor area into the 2.40:1 file. The 2.40:1 crop and full width 8:3 modes fix that.",
+    "6k_xpan240_48p": "Tested at 48p (3840x1600 and 4096x1728): true 2.40:1 proportions from 5536x2304 / 5456x2304 (~93% sensor width). Live view looks stretched; the recording is not.",
+    "6k_xpan240_60p": "Keeps the 2.40:1 file (3840x1600) and records a matching 5536x2304 crop (~93% sensor width). Untested at 50/60p: 59.94p reads as many pixels per second as the old XPan 60p, which stopped after a few seconds; try 50p first.",
+    "6k_xpan83_48p": "Tested at 48p (3840x1440 and 4096x1536): full sensor width (5952x2232) at true 8:3 (2.67:1) proportions. Live view looks stretched; the recording is not.",
+    "6k_xpan83_60p": "Full sensor width (5952x2232) recorded as 3840x1440 (8:3, 2.67:1). Untested at 50/60p: 59.94p reads as many pixels per second as the old XPan 60p, which stopped after a few seconds; try 50p first.",
     "3k_og_24p": "24p sensor timing was missing and is added now.",
     "alli_c4k_400": "29.97p was recorded once in an early test, with another method.",
     "alli_fhd_hfr": "Uses the stock Full HD 100/120p sensor mode.",
@@ -68,6 +80,10 @@ NOTES = {
 STOCK_IMPACT = {
     "6k_xpan_60p": "Shares 4K size code: normal 4K recordings may fail while this mode is on.",
     "6k_xpan_48p": "Shares 4K and C4K size code: normal 4K/C4K recordings may fail while this mode is on.",
+    "6k_xpan240_60p": "Shares 4K size code: normal 4K recordings may fail while this mode is on.",
+    "6k_xpan240_48p": "Shares 4K and C4K size code: normal 4K/C4K recordings may fail while this mode is on.",
+    "6k_xpan83_60p": "Shares 4K size code: normal 4K recordings may fail while this mode is on.",
+    "6k_xpan83_48p": "Shares 4K and C4K size code: normal 4K/C4K recordings may fail while this mode is on.",
     "3k_og_60p": "Shares 4K size code: normal 4K recordings may fail while this mode is on.",
     "3k_og_48p": "Shares 4K size code: normal 4K recordings may fail while this mode is on.",
     "full_height_48p": "Shares 3.3K size code: normal 3.3K 4:3 recordings may fail while this mode is on.",
@@ -77,17 +93,12 @@ STOCK_IMPACT = {
     "2k_og_120p": "Shares Full HD size code: normal Full HD recordings may fail while this mode is on.",
     "3k_scope_hfr": "Shares Full HD size code: normal Full HD recordings may fail while this mode is on.",
     "3k_ultra_hfr": "Shares Full HD size code: normal Full HD recordings may fail while this mode is on.",
+    "3k_scope_hfr_3p": "Shares Full HD size code: normal Full HD recordings may fail while this mode is on.",
 }
 CODEC = {"prores_422": "ProRes 422 10-bit", "prores_422_hq": "ProRes 422 HQ 10-bit"}
 SIZE = {"c4k_4096x2160": "4096x2160", "4k_3840x2160": "3840x2160", "3.3k_a4k_3328x2496": "3328x2496", "fhd_1920x1080": "1920x1080"}
 # menu entry -> (encoder settings, menu text) in memory
-ENTRY = {
-    0x94: (0x11DC3A588, 0x11F2007A0), 0xA6: (0x11DC3A4C8, 0x11F2007A0), 0xB8: (0x11DC35EA8, 0x11F200830),
-    0xCD: (0x11DC35DE8, 0x11F200830), 0xB5: (0x11DC373A8, 0x11F2004A0), 0xB6: (0x11DC368C8, 0x11F200560),
-    0xDB: (0x11DC31708, 0x11F2006E0), 0xD9: (0x11DC319A8, 0x11F200920), 0x13F: (0x11DC3F208, 0x11F200A40),
-    0x13B: (0x11DC3F868, 0x11F200A10), 0x16F: (0x11DC260C8, 0x11F200860), 0xFB: (0x11DC25EE8, 0x11F2009E0),
-    0xFD: (0x11DC2C968, 0x11F2003B0), 0xFE: (0x11DC2B3A8, 0x11F200440),
-}
+ENTRY = ml.APPEND_ENTRIES
 
 
 def records():
@@ -124,8 +135,9 @@ def describe(m, dump, recs):
         codec = "H.265" if r["chroma_prof_label"] == "420" else "H.264"
         assert r["f1_name"] == "mov" and r["w6_gop"] in ("1", "2") and r["bitdepth_label"] == "10bit"
         chroma = ":".join(r["chroma_prof_label"])
+        mbps = now.get(int(r["va_hex"], 16) + 0x14, int(r["w5_mbps"]))  # a mode may raise the rate
         out.append({"size": f"{w}x{h}", "fps": r["fps_label"].split("p")[0] + "p", "codec": f"{codec} 10-bit {chroma} LongGOP",
-                    "mbps": int(r["w5_mbps"]), "label": label})
+                    "mbps": mbps, "label": label})
     return out
 
 
@@ -151,6 +163,7 @@ def main():
     missing = [k for k in modes if k not in NAMES and modes[k]["sensor"] != "stock"]
     assert not missing, missing
     cells, index, out, recs, times = [], {}, [], records(), {}
+    twin_recs = ml.menu_records()
     for m in modes.values():
         t = re.search(r"drv=(0x\w+).*?~([\d.]+) ?ms", m["sensor"])
         if t:
@@ -168,9 +181,15 @@ def main():
                 cells.append([kind, addr, stock])
             ops.append([index[(kind, addr)], op["val"]])
         group = "RECORDING MODES" if m["group"] == "REC MODES" else m["group"]
+        swaps = ml.twin_swaps(m, lambda va: dump.read(va, 4), twin_recs)
+        impact = STOCK_IMPACT.get(key, "")
+        if swaps:  # PS529169: the renamed 4:2:2 Full HD 120p entry recorded a green picture
+            impact += (" " if impact else "") + ("While it is on, the 4:2:2 entry it renames is replaced by this "
+                                                 "mode in the MOV list: that one recorded a green picture.")
         out.append({"id": key, "name": NAMES.get(key, m["name"]), "desc": NOTES.get(key, ""),
-                    "stock_impact": STOCK_IMPACT.get(key, ""), "tested": key in TESTED, "group": group,
-                    "sensor": sensor(m, times), "entries": describe(m, dump, recs), "rows": ml.menu_rows(m), "ops": ops})
+                    "stock_impact": impact, "tested": key in TESTED, "group": group,
+                    "sensor": sensor(m, times), "entries": describe(m, dump, recs), "rows": ml.menu_rows(m),
+                    "swaps": swaps, "ops": ops})
     assert len(out) <= 32  # the mark in camera memory has 32 bits
     for m in out:
         m["conflicts"] = [o["id"] for o in out if o is not m and hard_conflict(cells, m, o)]
@@ -186,6 +205,8 @@ def soft_cell(a):
     The sensor crop table starts at 0x11EABEFE0 and is not soft: a mode that loses a crop records
     the other mode's sensor area at its own size."""
     if 0x11EABEF00 <= a < 0x11EABEFE0 or 0x11EAC99E0 <= a < 0x11EAC9A40:
+        return True
+    if 0x11D325440 <= a < 0x11D325480 or 0x11D363B50 <= a < 0x11D363BC4:
         return True
     for lo in (0x11D14E320, 0x11D14F818, 0x11D158438, 0x11D15BC30, 0x11D253020, 0x11D2F5770, 0x11D2F5760, 0x11D328800):
         if a in (lo, lo + 4):
@@ -218,6 +239,9 @@ def catalog_id(cells, modes):
         for t, r in enumerate(m["rows"]):
             for q in r:
                 mix(t << 16 | q)
+        for t, off, w in m["swaps"]:
+            mix(t << 16 | off)
+            mix(w)
     return h
 
 
@@ -260,8 +284,15 @@ def os_header(cells, modes):
     for i in range(0, len(q), 12):
         L.append("    " + " ".join(f"0x{x:04X}," for x in q[i:i + 12]))
     L.append("};")
+    sw = [x for m in modes for x in m["swaps"]]
+    L.append("/* Stock MOV list rows pointed at the mode's own entry while it is on: the 4:2:2 twin shows the")
+    L.append("   mode's text but keeps its stock size and records a green picture. { new word, byte offset, table } */")
+    L.append(f"static const kmode_swap_t k_mode_swaps[{max(len(sw), 1)}] = {{")
+    for t, off, w in sw or [[0, 0, 0]]:
+        L.append(f"    {{ 0x{w:08X}U, 0x{off:03X}U, {t} }},")
+    L.append("};")
     L.append(f"static const kmode_t k_modes[{len(modes)}] = {{")
-    qn = 0
+    qn = sn = 0
     for m, st in zip(modes, start):
         rows = [len(r) for r in m["rows"]]
         name = m["name"].replace("All-Intra", "All-I").replace(" Mbps", "M").replace("ProRes 422 and 422 HQ", "ProRes 422/HQ").replace("CinemaScope", "Scope")
@@ -269,8 +300,9 @@ def os_header(cells, modes):
             name = name.replace(" (12-bit sensor)", ", 12-bit").replace("4K, C4K, 3.3K", "all sizes").replace("Full HD", "FHD")
         assert len(name) <= 31 and len(m["id"]) <= 23, name
         L.append(f'    {{ "{m["id"]}", "{name}", "{one_line(m)}",')
-        L.append(f'      {st}, {len(m["ops"])}, {qn}, {{ {", ".join(map(str, rows))} }}, {int(m["tested"])} }},')
+        L.append(f'      {st}, {len(m["ops"])}, {qn}, {{ {", ".join(map(str, rows))} }}, {int(m["tested"])}, {sn}, {len(m["swaps"])} }},')
         qn += sum(rows)
+        sn += len(m["swaps"])
     L.append("};")
     ids = [m["id"] for m in modes]
     L.append("/* Modes each mode can't be on together with (bit = index in k_modes). */")

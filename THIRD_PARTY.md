@@ -15,6 +15,7 @@ Downloaded while building, not stored here:
 |---|---|
 | [SDL 3](https://github.com/libsdl-org/SDL) | Zlib |
 | [libusb](https://github.com/libusb/libusb) (built into the Windows and Android apps) | LGPL-2.1-or-later |
+| [WinFsp](https://github.com/winfsp/winfsp) FUSE headers and import library (Windows `lightbulb-vdng.exe`; WinFsp itself is installed separately) | GPL-3.0 with the WinFsp FLOSS exception |
 | [Freedoom](https://freedoom.github.io/) (game data, for tests) | BSD-3-Clause |
 
 Earlier projects this research learned from (no code included):

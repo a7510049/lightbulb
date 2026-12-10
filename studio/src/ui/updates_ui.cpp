@@ -1,11 +1,11 @@
 // New versions from GitHub: Lightbulb OS is downloaded by itself, the app asks first.
+#include "ui/i18n.h"
 #include <SDL3/SDL.h>
 
 #include "core/log.h"
 #include "imgui.h"
 #include "platform/platform.h"
 #include "ui/app.h"
-#include "ui/i18n.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
@@ -112,12 +112,12 @@ void App::draw_update_bar() {
                     ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
   std::string v = releases_.studio ? releases_.studio->version : "";
   bool installing = app_update_ == AppUpdate::Installing, ready = app_update_ == AppUpdate::Ready;
-  std::string text;
-  if (is_zh()) {
-    text = installing ? "正在更新至 " + v : ready ? "已安裝版本 " + v : "有新版本 " + v + " 可供下載";
-  } else {
-    text = installing ? "Updating to " + v : ready ? "Version " + v + " is installed" : "Version " + v + " is available";
-  }
+#ifdef _WIN32
+  const char* ready_text = " is downloaded";  // the setup installs it after Studio closes
+#else
+  const char* ready_text = " is installed";
+#endif
+  std::string text = installing ? "Updating to " + v : ready ? "Version " + v + ready_text : "Version " + v + " is available";
   ImGui::AlignTextToFramePadding();
   if (installing) {
     Spinner(7);
@@ -125,13 +125,16 @@ void App::draw_update_bar() {
   }
   ImGui::TextUnformatted(text.c_str());
 #ifdef LB_SELF_UPDATE
+#ifdef _WIN32
+  const char* action = ready ? "Install and restart" : tr("Update", "立即更新");
+#else
   const char* action = ready ? tr("Restart now", "立即重新啟動") : tr("Update", "立即更新");
+#endif
 #else
   const char* action = tr("Open download page", "開啟下載頁面");
 #endif
-  const char* later = tr("Later", "稍後再說");
   if (!installing) {
-    float w = ButtonWidth(action) + ButtonWidth(later) + ImGui::GetStyle().ItemSpacing.x;
+    float w = ButtonWidth(action) + ButtonWidth(tr("Later", "稍後再說")) + ImGui::GetStyle().ItemSpacing.x;
     if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + w <= RightEdge()) {
       ImGui::SameLine();
       RightAlign(w);
@@ -144,7 +147,7 @@ void App::draw_update_bar() {
       }
     }
     ImGui::SameLine();
-    if (SecondaryButton(later)) update_hidden_ = true;
+    if (SecondaryButton(tr("Later", "稍後再說"))) update_hidden_ = true;
   }
   if (!update_error_.empty()) TextSmallWrappedDim("%s", update_error_.c_str());
   ImGui::EndChild();
@@ -155,18 +158,19 @@ void App::draw_update_bar() {
 void App::draw_update_settings() {
   SectionLabel(tr("UPDATES", "更新"));
   bool on = settings_.auto_update;
-  if (Check(tr("Check GitHub for updates", "自動檢查 GitHub 更新"), &on)) {
+  if (SwitchRow(tr("Check GitHub for updates", "自動檢查 GitHub 更新"), &on)) {
     settings_.auto_update = on;
     if (on) updates_checked_ = false;
     save_settings();
   }
-  TextSmallWrappedDim("%s", tr("Downloads new Lightbulb OS versions by itself. App updates and SD cards wait for you.",
-                               "會自動下載新版 Lightbulb OS；程式更新與 SD 卡安裝則由您決定時機。"));
-  TextSmallWrappedDim("Lightbulb Studio %s%s%s", LB_VERSION, os_version_.empty() ? "" : ", Lightbulb OS ", os_version_.c_str());
-  if (checking_updates_) TextSmallDim("%s", tr("Checking", "正在檢查..."));
+  TextSmallWrappedDim(tr("Downloads new Lightbulb OS versions by itself. App updates and SD cards wait for you.", "會自動下載新版 Lightbulb OS；程式更新與 SD 卡安裝則由您決定時機。"));
+  TextSmallWrappedDim("Lightbulb Studio %s%s%s%s", LB_VERSION, nightly_build() ? " (nightly)" : "",
+                      os_version_.empty() ? "" : ", Lightbulb OS ", os_version_.c_str());
+  if (nightly_build()) TextSmallWrappedDim("Nightly build: Lightbulb OS also comes from nightly builds. Not for recordings that matter.");
+  if (checking_updates_) TextSmallDim(tr("Checking", "正在檢查"));
   else if (!update_error_.empty()) TextSmallWrappedDim("%s", update_error_.c_str());
-  else if (app_update_ == AppUpdate::Available) TextSmallDim("%s", tr("A new version is available.", "有新版本可供更新。"));
-  else if (updates_checked_) TextSmallDim("%s", tr("Nothing newer found.", "已是最新版本。"));
+  else if (app_update_ == AppUpdate::Available) TextSmallDim(tr("A new version is available.", "有新版本可供更新。"));
+  else if (updates_checked_) TextSmallDim(tr("Nothing newer found.", "已是最新版本。"));
   if (SecondaryButton(tr("Check now", "立即檢查"), {0, 0}, !checking_updates_, tr("Checking", "正在檢查"))) {
     update_hidden_ = false;
     check_updates();

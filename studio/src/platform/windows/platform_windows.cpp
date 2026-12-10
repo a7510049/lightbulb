@@ -232,6 +232,8 @@ Status sync_file(const fs::path& p) {
 }
 
 Status sync_dir(const fs::path&) { return {}; }
+// Removable drives use quick removal (write-through) and every file is flushed on its own.
+Status sync_volume(const fs::path&) { return {}; }
 void drop_file_cache(const fs::path&) {}
 
 Status atomic_replace(const fs::path& from, const fs::path& to) {
@@ -283,7 +285,6 @@ fs::path exe_path() {
   return fs::path(buf);
 }
 fs::path old_exe() { fs::path p = exe_path(); p += L".old"; return p; }
-fs::path g_restart;
 }  // namespace
 
 Status http_download(const std::string& url, const fs::path& dst, uint64_t max_bytes) {
@@ -321,38 +322,45 @@ Status http_download(const std::string& url, const fs::path& dst, uint64_t max_b
   return st;
 }
 
-fs::path update_file() { fs::path p = exe_path(); p += L".new"; return p; }
+// Updates come as the setup program (lightbulb-studio-setup.exe), which also brings the
+// Virtual CinemaDNG helper. Installed with it, the setup runs silently once Studio has closed
+// and starts the new version. A copy started from anywhere else gets the setup's normal window.
+namespace {
+fs::path g_setup;
+bool installed_by_setup() {
+  std::error_code ec;
+  return fs::exists(exe_path().parent_path() / "uninstall.exe", ec);
+}
+}  // namespace
 
-// A running .exe cannot be overwritten, but it can be renamed.
+fs::path update_file() { return data_dir() / "lightbulb-studio-setup.exe"; }
+
 Status install_update(const fs::path& file, const std::string&) {
-  g_restart = exe_path();
-  if (!MoveFileExW(g_restart.c_str(), old_exe().c_str(), MOVEFILE_REPLACE_EXISTING)) return last_err("Replace this program");
-  if (!MoveFileExW(file.c_str(), g_restart.c_str(), MOVEFILE_WRITE_THROUGH)) {
-    Error e = last_err("Install the new version");
-    MoveFileExW(old_exe().c_str(), g_restart.c_str(), 0);
-    return e;
-  }
+  g_setup = file;
   return {};
 }
 
 void prepare_restart() {}
 void restart_if_prepared() {
-  if (g_restart.empty()) return;
+  if (g_setup.empty()) return;
   STARTUPINFOW si{};
   si.cb = sizeof si;
   PROCESS_INFORMATION pi{};
-  std::wstring cl = L"\"" + g_restart.wstring() + L"\"";
-  if (CreateProcessW(g_restart.c_str(), cl.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+  std::wstring cl = L"\"" + g_setup.wstring() + L"\"";
+  if (installed_by_setup()) cl += L" /S /RUN";  // waits until this program has exited
+  if (CreateProcessW(g_setup.c_str(), cl.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
   }
 }
 void clean_old_update() {
   std::error_code ec;
-  fs::remove(old_exe(), ec);
+  fs::remove(old_exe(), ec);  // left by the single-file updates of 2.4 and older
   fs::remove(update_file(), ec);
 }
 
 std::string default_python() { return "py"; }
+void try_mount_unmounted_cards(const std::string&, bool) {}
+int stale_card_driver(const std::string&, double) { return 0; }
 
 }  // namespace lb::platform

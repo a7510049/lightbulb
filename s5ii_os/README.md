@@ -2,7 +2,9 @@
 
 The program that runs on the camera, the USB tools, and the research reports for the Panasonic DC-S5M2 (`MC8223`, firmware 3.7).
 
-Current stage: B25, Lightbulb OS v1.6.2. It has 23 patches and 28 extra recording modes, and blocks writes to the settings the camera can save permanently. Internal RAW video doesn't work yet: no RAW clip has been recorded.
+Current stage: B25, Lightbulb OS v1.8. It has 23 patches and 31 extra recording modes, and blocks writes to the settings the camera can save permanently. It records RAW video to the SD card: 12-bit lossless S5RAW 2 ([spec](docs/raw/S5RAW2_SPECS.md)), 3K 2.39:1 at 24p. The menu starts in the Monochrome theme.
+
+![Lightbulb OS home menu](docs/screenshots/home.png)
 
 For the overall status, start with the [main README](../README.md). The research logs B1 to B24 are listed in [research](../research/README.md).
 
@@ -11,7 +13,7 @@ For the overall status, start with the [main README](../README.md). The research
 | Path | Contents |
 | :--- | :--- |
 | `kernel/` | The core of Lightbulb OS: tasks, display, input, scanner, measuring tools, patches (`kern_patches.c`), recording modes (`kern_modes.c`) |
-| `modules/` | Modules it can load: Doom, inspector, settings, workbench, scanner |
+| `modules/` | Modules it can load: RAW video, Doom, inspector, settings, workbench, display probe, scanner |
 | `include/` | Headers and the service table |
 | `runtime/` | AArch64 start code (`crt0`) and `lantern_libc` |
 | `shell/` | Home screen |
@@ -33,6 +35,16 @@ make -C s5ii_os            # Lightbulb OS, tests and safety audit
 make -C s5ii_os scan-test  # scanner test
 make -C s5ii_os s5raw-test # S5RAW writer test
 ```
+
+Screenshots of the camera menus (as in `docs/screenshots/`) come from the host test:
+
+```bash
+LB_FB_DUMP_DIR=/tmp/fb ./s5ii_os/build/lantern_host_test doom/freedoom1.wad   # run from the repo root
+python3 s5ii_os/tools/fb2png.py s5ii_os/include/s5ii_clut_opaque.h /tmp/fb/*.raw
+python3 s5ii_os/tools/fb2png.py --bg frame.jpg s5ii_os/include/s5ii_clut_opaque.h /tmp/fb/raw_live.raw  # live view picture behind
+```
+
+The `tour_*` screens (home, tools, patch tabs, settings) are only drawn when `LB_FB_DUMP_DIR` is set.
 
 The Makefile expects Doom in `../doom/s5ii_doom`, `../doom/generic/doomgeneric` and `../doom/freedoom1.wad`.
 

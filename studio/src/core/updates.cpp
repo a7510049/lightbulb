@@ -45,7 +45,7 @@ bool version_newer(const std::string& a, const std::string& b) {
   return x > y;
 }
 
-Result<Releases> parse_releases(const std::string& text, const std::string& studio_asset) {
+Result<Releases> parse_releases(const std::string& text, const std::string& studio_asset, bool nightly) {
   Releases out;
   json list = json::parse(text, nullptr, false);
   if (!list.is_array()) return err("GitHub sent an unexpected answer.");
@@ -80,11 +80,23 @@ Result<Releases> parse_releases(const std::string& text, const std::string& stud
     }
   };
   for (auto& rel : list) {
-    if (!rel.is_object() || flag(rel, "draft") || flag(rel, "prerelease")) continue;
+    if (!rel.is_object() || flag(rel, "draft")) continue;
+    if (flag(rel, "prerelease")) {
+      if (nightly) consider(rel, "nightly-", "BULB.TXT", kMaxOs, out.os);
+      continue;
+    }
     consider(rel, "os-v", "BULB.TXT", kMaxOs, out.os);
     consider(rel, "studio-v", studio_asset, kMaxApp, out.studio);
   }
   return out;
+}
+
+bool nightly_build() {
+#ifdef LB_NIGHTLY
+  return true;
+#else
+  return false;
+#endif
 }
 
 Result<Releases> check_releases(const Fetch& fetch, const fs::path& tmp_dir) {
@@ -95,7 +107,7 @@ Result<Releases> check_releases(const Fetch& fetch, const fs::path& tmp_dir) {
   std::string text = s ? slurp(f) : "";
   fs::remove(f, ec);
   if (!s) return err(s.error());
-  return parse_releases(text, studio_asset_name());
+  return parse_releases(text, studio_asset_name(), nightly_build());
 }
 
 Status download_release(const Release& r, const fs::path& dst, const Fetch& fetch) {
@@ -143,7 +155,7 @@ const char* studio_asset_name() {
 #if defined(__ANDROID__)
   return "lightbulb-studio.apk";
 #elif defined(_WIN32)
-  return "lightbulb-studio.exe";
+  return "lightbulb-studio-setup.exe";
 #elif defined(__linux__) && defined(__x86_64__)
   return "lightbulb-studio-linux-x86_64";
 #else

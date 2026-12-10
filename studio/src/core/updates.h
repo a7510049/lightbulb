@@ -28,8 +28,11 @@ struct Releases {
 using Fetch = std::function<Status(const std::string& url, const std::filesystem::path& dst, uint64_t max_bytes)>;
 
 bool version_newer(const std::string& a, const std::string& b);  // a > b
-// Newest full release of each kind that has the wanted file and a SHA-256 for it.
-Result<Releases> parse_releases(const std::string& json, const std::string& studio_asset);
+// Newest full release of each kind that has the wanted file and a SHA-256 for it. A nightly
+// build (`nightly`) also takes Lightbulb OS from nightly prereleases, tagged nightly-<version>;
+// the app itself is never updated to a prerelease.
+Result<Releases> parse_releases(const std::string& json, const std::string& studio_asset, bool nightly = false);
+bool nightly_build();  // built from the nightly branch
 Result<Releases> check_releases(const Fetch& fetch, const std::filesystem::path& tmp_dir);
 // Downloads to `dst`. The old file is replaced only after size and SHA-256 match.
 Status download_release(const Release& r, const std::filesystem::path& dst, const Fetch& fetch);

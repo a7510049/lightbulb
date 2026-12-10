@@ -1,0 +1,6 @@
+{
+  "schema": "lightbulb-test-runs-index-v1",
+  "plan_version": "1.0.0",
+  "note": "Only reviewed physical bench reports belong here. Simulated CI runs are excluded and never qualify for Tested status.",
+  "runs": []
+}

@@ -2,8 +2,8 @@
 1 ICON "lightbulb.ico"
 1 24 "lightbulb.manifest"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 2,3,4,0
-PRODUCTVERSION 2,3,4,0
+FILEVERSION 2,5,0,0
+PRODUCTVERSION 2,5,0,0
 FILETYPE 1
 BEGIN
   BLOCK "StringFileInfo"
@@ -12,7 +12,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Lightbulb Studio"
       VALUE "ProductName", "Lightbulb Studio"
-      VALUE "FileVersion", "2.3.4"
+      VALUE "FileVersion", "2.5.0"
     END
   END
   BLOCK "VarFileInfo"

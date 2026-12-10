@@ -1,4 +1,7 @@
+#include "ui/i18n.h"
 #include "ui/app.h"
+
+#include <thread>
 
 #include <SDL3/SDL.h>
 
@@ -7,9 +10,11 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <utility>
 #include <vector>
 
+#include "core/card_io.h"
 #include "core/helper_transport.h"
 #include "core/log.h"
 #include "core/mock_transport.h"
@@ -17,12 +22,12 @@
 #include "core/sha256.h"
 #include "core/support_bundle.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "platform/platform.h"
 #include "platform/usb/usb.h"
 #ifdef __ANDROID__
 #include "platform/platform_android.h"
 #endif
-#include "ui/i18n.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
 
@@ -49,8 +54,21 @@ App::App(SDL_Window* window, AppOptions opt) : window_(window), opt_(opt) {
   };
   jobs_.set_wake(wake);
   net_.set_wake(wake);
+  raw_io_.set_wake(wake);
+  {
+    unsigned hw = std::thread::hardware_concurrency();
+    int workers = hw > 2 ? static_cast<int>(std::min(4u, hw - 1)) : 1;
+    raw_prefetch_ = std::make_unique<RawFramePrefetch>(workers, wake);
+  }
   if (opt_.force_demo) settings_.demo_mode = true;
+  if (opt_.initial_tab == TabDev) settings_.show_stability_testing = true;
+  raw_export_audio_ = settings_.raw_export_audio;
+  raw_export_fill_gaps_ = settings_.raw_export_fill_gaps;
+  raw_export_dng_bits_ = settings_.raw_export_dng_bits;
+  raw_export_dng_lj92_ = settings_.raw_export_dng_lj92;
+  raw_deband_ = settings_.raw_deband;
   tab_ = opt_.initial_tab;
+  if (tab_ == TabDiag || tab_ == TabDev) tools_tab_ = tab_;
   sel_ = settings_.patch_selection;
   for (auto& p : builtin_catalog().patches)
     if (!sel_.count(p.id)) sel_[p.id] = 0;
@@ -58,7 +76,7 @@ App::App(SDL_Window* window, AppOptions opt) : window_(window), opt_(opt) {
   std::erase_if(sel_modes_, [](auto& id) { return !builtin_modes().find(id); });
   patch_page_ = opt_.patch_page;
   if (opt_.demo_patches) {
-    sel_modes_ = {"full_height_48p", "6k_xpan_60p", "2k_og_120p"};
+    sel_modes_ = {"full_height_48p", "6k_xpan240_48p"};
     if (opt_.patch_page) sel_modes_ = {"3k_og_60p", "full_height_48p", "2k_og_120p"};
     sel_["tdnr_alpha"] = 1;
     sel_["r2y_edge"] = 1;
@@ -76,13 +94,18 @@ App::App(SDL_Window* window, AppOptions opt) : window_(window), opt_(opt) {
   if (opt_.demo_boot) boot(false);
   if (opt_.open_settings) open_settings();
   show_activity_ = opt_.show_activity;
+  if (opt_.raw_panel >= 0 && opt_.raw_panel <= 3) raw_panel_ = opt_.raw_panel;
 }
 
 App::~App() {
+  vdng_unmount();
+  release_raw_audio();
+  release_raw_texture();
   {
     std::lock_guard lk(dialog_link_->mu);
     dialog_link_->app = nullptr;  // a file dialog may still be open and answer later
   }
+  raw_io_.cancel();
   jobs_.cancel();
   net_.cancel();
 }
@@ -93,10 +116,9 @@ bool App::request_quit() {
   if (quit_asked_ || !v.user_work) return true;
   quit_asked_ = true;
   if (show_settings_) { commit_settings_fields(); show_settings_ = false; }
-  std::string task = v.title.empty() ? std::string(tr("A task", "某項工作")) : v.title;
-  std::string msg = is_zh() ? (task + " 仍在執行中。現在關閉將會提前中止該工作。")
-                            : (task + " is still running. Closing stops it before it is finished.");
-  confirm_ = Confirm{tr("Close while working?", "工作尚未完成，確定要關閉？"), msg,
+  confirm_ = Confirm{tr("Close while working?", "工作尚未完成，確定要關閉？"),
+                     (v.title.empty() ? std::string(tr("A task", "某項工作")) : v.title) +
+                         " is still running. Closing stops it before it is finished.",
                      tr("Close anyway", "強制關閉"), [this] { quit_now_ = true; }, [this] { quit_asked_ = false; }};
   return false;
 }
@@ -107,6 +129,7 @@ bool App::go_back() {
     back_pressed_ = true;  // the open dialog handles it like Esc
     return true;
   }
+  if (raw_fullscreen_) { raw_fullscreen_ = false; return true; }
   if (show_activity_) { show_activity_ = false; return true; }
   if (tab_ != TabSd) { go_to_tab(TabSd); return true; }
   return false;
@@ -151,8 +174,7 @@ void App::pick_build() {
       void* data = SDL_LoadFile(picked.c_str(), &n);
       if (!data || n == 0 || n > 64u * 1024 * 1024) {
         SDL_free(data);
-        return err(data ? tr("That file does not look like a BULB.TXT.", "該檔案似乎不是有效的 BULB.TXT。")
-                        : std::string(tr("Could not read the file: ", "無法讀取檔案：")) + SDL_GetError());
+        return err(data ? tr("That file does not look like a BULB.TXT.", "該檔案似乎不是有效的 BULB.TXT。") : std::string(tr("Could not read the file: ", "無法讀取檔案：")) + SDL_GetError());
       }
       fs::path dst = platform::data_dir() / "build" / "BULB.TXT";
       Status s = write_file_safely(dst, {static_cast<unsigned char*>(data), n}, "BULB.OLD");
@@ -169,10 +191,15 @@ void App::pick_build() {
   });
 }
 
-bool App::idle() const { return !jobs_.busy(); }
+bool App::idle() const { return !jobs_.busy() && !raw_io_.busy(); }
 
 bool App::animating() const {
-  return busy() || net_.view().user_work || (tab_ == TabSd && !cards_scanned_) || (tab_ == TabStart && !cam_checked_);
+  return busy() || net_.view().user_work ||
+         (tab_ == TabSd && !cards_scanned_) ||
+         (tab_ == TabRaw && (raw_playing_ || raw_loading_)) ||
+         (tab_ == TabStart && !cam_checked_) ||
+         (raw_fullscreen_ && Clock::now() - raw_fs_touched_ < 4s) ||
+         (TouchUi() && Clock::now() - content_scrolled_at_ < 2s);
 }
 
 fs::path App::helper_script() const {
@@ -233,16 +260,24 @@ void App::prepare_demo_assets() {
 void App::frame() {
   jobs_.pump();
   net_.pump();
+  raw_io_.pump();
 
   // Background refresh:
-  //  - SD cards every 2 s on any tab that displays/uses SD cards (SD card, Patches -> SD, Diagnostics -> Card logs)
+  //  - SD cards every 2 s on any tab that displays/uses SD cards (skipped while RAW playback/load is active!)
   //  - Camera every 4 s on Patches (so idle polling doesn't contend with patch work), 2 s on Start/Diag, 5 s when disconnected
   auto now = Clock::now();
   if (!jobs_.busy()) {
-    bool need_sd = tab_ == TabSd || (tab_ == TabPatches && patch_target_ == 1) || (tab_ == TabDiag && diag_tab_ == 1);
+    bool raw_active = (tab_ == TabRaw && (raw_playing_ || raw_loading_));
+    bool need_sd = tab_ == TabSd || (tab_ == TabRaw && !raw_active) ||
+                   (tab_ == TabPatches && patch_target_ == 1) || (tab_ == TabDiag && diag_tab_ == 1);
+    if (scanning_ && now - last_scan_ > 60s) scanning_ = user_scan_ = false;  // never wait forever on one scan
     if (need_sd && !scanning_ && now - last_scan_ > 2s) scan_cards(true);
     auto period = !cam_connected_ ? 5s : (tab_ == TabPatches ? 4s : 2s);
-    if (tab_ != TabSd && !polling_ && now - last_poll_ > period) poll_camera();
+    bool may_poll = tab_ != TabSd;
+#ifndef __ANDROID__
+    may_poll = may_poll || !cam_checked_;  // one first check, so the header never claims to be checking forever
+#endif
+    if (may_poll && !polling_ && now - last_poll_ > period) poll_camera();
   }
 
   if (settings_.auto_update && !opt_.force_demo && !checking_updates_ && (!updates_checked_ || now - last_update_check_ > 6h))
@@ -267,33 +302,66 @@ void App::frame() {
     col_x_ = inner_x + std::max(0.f, (inner_w - reserve - col_w_) * 0.5f);
     narrow_ = col_w_ < 640 * s0;
     compact_ = col_w_ < 470 * s0;
+#ifdef __ANDROID__
+    bottom_nav_ = true;
+#else
+    bottom_nav_ = compact_;
+#endif
+    nav_h_ = bottom_nav_ ? 66 * s0 : 0;
+    nav_reserve_ = bottom_nav_ ? nav_h_ - (narrow_ ? 8 * s0 : 14 * s0) + 6 * s0 : 0;
   }
+  SetPageTitleInBar(bottom_nav_);
   ImGui::SetNextWindowPos(vp->WorkPos);
   ImGui::SetNextWindowSize(vp->WorkSize);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {margin, 16 * s0});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {margin, narrow_ ? 8 * s0 : 14 * s0});
   ImGui::Begin("##root", nullptr,
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar);
+                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
   ImGui::PopStyleVar();
   float sc = ImGui::GetStyle().FontScaleDpi;
 
-  // Ctrl+1..4 switches tabs, Ctrl+, opens Settings.
+  // Ctrl+1..5 (or 1..6 when Stability testing is enabled) switches tabs, Ctrl+, opens Settings.
   if (ImGui::GetIO().KeyCtrl && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) {
-    for (int i = 0; i < 4; ++i)
+    int max_tabs = settings_.show_stability_testing ? 6 : 5;
+    for (int i = 0; i < max_tabs; ++i)
       if (ImGui::IsKeyPressed(ImGuiKey(ImGuiKey_1 + i), false)) go_to_tab(i);
     if (ImGui::IsKeyPressed(ImGuiKey_Comma, false)) open_settings();
   }
 
-  draw_header();
+  if (bottom_nav_) draw_app_bar();
+  else draw_header();
   if (settings_.demo_mode) draw_demo_banner();
   draw_update_bar();
 
   // Scrollable content column (max 880 px wide, centered); footer stays pinned.
   float drawer_h = std::min(190 * sc, vp->WorkSize.y * 0.3f);
-  float footer_h = 58 * sc + (show_activity_ ? drawer_h : 0);
+  // The footer's height is measured (last pass), so header + content + footer fit exactly
+  // and the window itself never scrolls.
+  bool footer = !bottom_nav_ || footer_has_news();
+  float footer_h = footer ? (footer_row_h_ > 0 ? footer_row_h_ : 58 * sc) + (show_activity_ ? drawer_h : 0) + nav_reserve_
+                          : nav_h_;
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
   ImGui::PushID(tab_);  // each tab keeps its own scroll position
+  // With a finger: a thin overlay scroll indicator that shows while the page moves, then fades.
+  bool touch = TouchUi();
+  if (touch) {
+    float since = std::chrono::duration<float>(Clock::now() - content_scrolled_at_).count();
+    int a = since < 0.8f ? 90 : since < 1.6f ? int(90 * (1.6f - since) / 0.8f) : 0;
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 4 * sc);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, IM_COL32(255, 255, 255, a));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, IM_COL32(255, 255, 255, a));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, IM_COL32(255, 255, 255, a));
+  }
   ImGui::BeginChild("##content", {0, -footer_h}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+  if (touch) {
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
+    float sy = ImGui::GetScrollY();
+    if (std::fabs(sy - content_scroll_y_) > 0.5f) {
+      if (content_scroll_y_ >= 0) content_scrolled_at_ = Clock::now();
+      content_scroll_y_ = sy;
+    }
+  }
   ImGui::PopStyleVar();
   float colw = col_w_;
   // Absolute x so the column never shifts when the scrollbar appears.
@@ -301,11 +369,18 @@ void App::frame() {
   ImGui::BeginGroup();
   ImGui::PushItemWidth(colw);
   ImGui::BeginChild("##column", {colw, 0}, ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoBackground);
+  if (bottom_nav_ && settings_.show_stability_testing && (tab_ == TabDiag || tab_ == TabDev)) {
+    int page = tab_ == TabDev ? 1 : 0;
+    if (Segmented("##tools", {tr("Diagnostics", "診斷"), tr("Stability testing", "穩定性測試")}, &page, -1)) go_to_tab(page ? TabDev : TabDiag);
+    VSpace(10);
+  }
   switch (tab_) {
     case TabSd: tab_sd(); break;
     case TabStart: tab_start(); break;
     case TabPatches: tab_patches(); break;
+    case TabRaw: tab_raw(); break;
     case TabDiag: tab_diagnostics(); break;
+    case TabDev: tab_dev(); break;
   }
   VSpace(24);
   ImGui::EndChild();
@@ -313,11 +388,22 @@ void App::frame() {
   ImGui::EndGroup();
   ImGui::EndChild();
   ImGui::PopID();
+  float content_bottom = ImGui::GetItemRectMax().y;
 
-  draw_footer();
+  if (footer) draw_footer();
+  if (bottom_nav_) draw_bottom_nav();
+  if (float need = std::ceil(footer_row_bottom_ - content_bottom); footer && need > 0 && std::fabs(need - footer_row_h_) > 0.5f) {
+    footer_row_h_ = need;
+    relayout_ = true;
+  }
   draw_settings();
   draw_preview_popup();
   draw_confirm();
+  if (raw_fullscreen_) draw_raw_fullscreen();
+  if (!raw_fullscreen_ && raw_fs_window_) {
+    if (SDL_Window* w = SDL_GL_GetCurrentWindow()) SDL_SetWindowFullscreen(w, false);
+    raw_fs_window_ = false;
+  }
   back_pressed_ = false;
   ImGui::End();
 }
@@ -327,42 +413,42 @@ void App::draw_header() {
   auto* dl = ImGui::GetWindowDrawList();
   ImVec2 p = ImGui::GetCursorScreenPos();
   float W = ImGui::GetContentRegionAvail().x;
-  float h = 40 * sc;
-  std::vector<const char*> tabs{tr("SD card", "SD 記憶卡"), tr("Camera", "相機"), tr("Patches", "修補項目"),
-                                compact_ ? tr("Debug", "診斷") : tr("Diagnostics", "系統診斷")};
+  float h = narrow_ ? 34 * sc : 40 * sc;
+  std::vector<const char*> tabs{tr("SD card", "SD 記憶卡"), tr("Camera", "相機"), tr("Patches", "修補項目"), "RAW", tr("Diagnostics", "診斷")};
+  if (settings_.show_stability_testing) tabs.push_back(tr("Stability testing", "穩定性測試"));
 
-  // Measure everything first, then pick a layout that fits:
-  //   wide   : [bulb Lightbulb] [tabs] .......... [dot status] [Settings]
-  //   medium : same, status shrinks to a dot (text in tooltip)
-  //   narrow : [bulb Lightbulb] ...... [dot] [Settings]   /   [tabs] on a second row
+  // Measure everything first, then pick a layout that fits WITHOUT leaving an unlabeled orphan dot:
+  //   wide   : [bulb Lightbulb] [tabs] .......... [dot status] [Settings]   [x]
+  //   medium/narrow : [bulb Lightbulb] ...... [dot status] [Settings]   /   [tabs] on row 2
   ImGui::PushFont(fonts().bold, size::Title);
   float th = ImGui::GetTextLineHeight();
   float wordmark_w = 34 * sc + ImGui::CalcTextSize("Lightbulb").x;
   ImGui::PopFont();
-  float tabs_w = 0;
-  for (size_t i = 0; i < tabs.size(); ++i) tabs_w += TextWidth(tabs[i], size::Body + 1) + (i ? 28 * sc : 0);
+  // Measured with the gap SegmentedTabs draws, so the one-row test is exact.
+  auto tab_text_w = [&] {
+    float w = 0;
+    for (auto* t : tabs) w += TextWidth(t, size::Body + 1);
+    return w;
+  };
+  float tab_gap = 28 * sc;
+  float tabs_w = tab_text_w() + tab_gap * float(tabs.size() - 1);
 
-  std::string pill;
-  ImU32 pill_col;
-  if (!cam_checked_) { pill = tr("Checking camera", "正在偵測相機"); pill_col = col::TextDim; }
-  else if (!cam_connected_) { pill = tr("No camera", "未連接相機"); pill_col = col::TextFaint; }
-  else if (!cam_.pre.ok) { pill = tr("Camera not supported", "不支援此相機"); pill_col = col::Bad; }
-  else if (cam_.os_running) { pill = tr("Lightbulb running", "Lightbulb 執行中"); pill_col = col::Ok; }
-  else { pill = tr("Camera ready", "相機已就緒"); pill_col = col::Ok; }
+  StatusLine cs = camera_status();
+  std::string pill = cs.text;
+  ImU32 pill_col = cs.color;
   const char* settings_label = tr("Settings", "設定");
   float btn_w = ButtonWidth(settings_label);
   float dot_w = 9 * sc;
   float pill_text_w = 8 * sc + ImGui::CalcTextSize(pill.c_str()).x;
 
-  // Systems that draw no title bar (tiling Wayland desktops) need a close button here.
+  // Systems that draw no title bar (tiling Wayland desktops) need a close button here, separated clearly from Settings.
   float close_w = 0;
 #if defined(__linux__) && !defined(__ANDROID__)
-  close_w = ImGui::GetFrameHeight() + 8 * sc;
+  close_w = ImGui::GetFrameHeight() + 20 * sc;
 #endif
-  float gap = 40 * sc;
-  bool show_pill_text = wordmark_w + gap + tabs_w + gap + dot_w + pill_text_w + 20 * sc + btn_w + close_w <= W;
-  bool one_row = wordmark_w + gap + tabs_w + gap + dot_w + 20 * sc + btn_w + close_w <= W;
-  if (!one_row) show_pill_text = wordmark_w + gap + dot_w + pill_text_w + 20 * sc + btn_w + close_w <= W;
+  float gap = 32 * sc;
+  bool one_row = wordmark_w + gap + tabs_w + gap + dot_w + pill_text_w + 18 * sc + btn_w + close_w <= W;
+  bool show_pill_text = one_row || (wordmark_w + 16 * sc + dot_w + pill_text_w + 16 * sc + btn_w + close_w <= W);
 
   // Wordmark
   ImVec2 c{p.x + 11 * sc, p.y + h * 0.5f};
@@ -377,7 +463,7 @@ void App::draw_header() {
   float right = p.x + W - close_w;
   float y = p.y + (h - fh) * 0.5f;
   float status_w = dot_w + (show_pill_text ? pill_text_w : 0);
-  ImGui::SetCursorScreenPos({right - btn_w - 20 * sc - status_w, y});
+  ImGui::SetCursorScreenPos({right - btn_w - 18 * sc - status_w, y});
   Dot(pill_col, 4.5f);
   if (ImGui::IsItemClicked()) go_to_tab(TabStart);
   if (ImGui::IsItemHovered()) Tooltip("%s%s%s", pill.c_str(), cam_error_.empty() ? "" : "\n", cam_error_.c_str());
@@ -397,27 +483,222 @@ void App::draw_header() {
     ImGui::SetCursorScreenPos(cp);
     if (ImGui::InvisibleButton("##close", {fh, fh})) close_clicked_ = true;
     bool hov = ImGui::IsItemHovered();
-    if (hov || ImGui::IsItemFocused()) dl->AddRectFilled(cp, {cp.x + fh, cp.y + fh}, hov ? IM_COL32(190, 45, 45, 255) : col::SurfaceHi, 10 * sc);
+    if (hov || ImGui::IsItemFocused()) dl->AddRectFilled(cp, {cp.x + fh, cp.y + fh}, hov ? IM_COL32(190, 45, 45, 255) : col::SurfaceHi, 8 * sc);
     ImVec2 m{cp.x + fh * 0.5f, cp.y + fh * 0.5f};
     float r = 5.5f * sc;
     dl->AddLine({m.x - r, m.y - r}, {m.x + r, m.y + r}, hov ? IM_COL32_WHITE : col::TextDim, 1.8f * sc);
     dl->AddLine({m.x - r, m.y + r}, {m.x + r, m.y - r}, hov ? IM_COL32_WHITE : col::TextDim, 1.8f * sc);
-    if (hov) Tooltip("%s", tr("Close (Ctrl+Q)", "關閉 (Ctrl+Q)"));
+    if (hov) Tooltip("Close window (Ctrl+Q)");
   }
 
-  // Tabs: inline when they fit, otherwise on their own row
-  float row2 = one_row ? 0 : h + 6 * sc;
-  ImGui::SetCursorScreenPos({one_row ? p.x + wordmark_w + gap : p.x, p.y + row2});
+  // Tabs: inline when they fit with full status label, otherwise a second row.
+  // When the second row is wider than the viewport (e.g. phones with Stability testing enabled),
+  // keep full readable tab labels in a smooth horizontally scrollable strip with subtle edge fades.
+  float row2_h = one_row ? h : (narrow_ ? 34 * sc : 36 * sc);
+  float row2 = one_row ? 0 : h + (narrow_ ? 10 * sc : 6 * sc);
+  float n_gaps = float(tabs.size() - 1);
+  bool scroll_tabs = false;
+  if (!one_row) {
+    float min_gap = 20 * sc;
+    float full_w = tab_text_w() + n_gaps * min_gap;
+    if (full_w > W + 1.0f) {
+      scroll_tabs = true;
+      tab_gap = min_gap;
+    } else {
+      tab_gap = std::clamp((W - tab_text_w()) / n_gaps, min_gap, 28 * sc);
+    }
+  }
+  ImVec2 tabs_pos{one_row ? p.x + wordmark_w + gap : p.x, p.y + row2};
+  ImGui::SetCursorScreenPos(tabs_pos);
   int t = tab_;
-  if (SegmentedTabs("tabs", tabs, &t, h)) {
-    go_to_tab(t);
+  if (scroll_tabs) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+    ImGui::BeginChild("##tabs_scroll", {W, row2_h}, ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar();
+    if (ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel != 0.0f) {
+      float next_sx = std::clamp(ImGui::GetScrollX() - ImGui::GetIO().MouseWheel * 48.0f * sc,
+                                 0.0f, ImGui::GetScrollMaxX());
+      ImGui::SetScrollX(next_sx);
+    }
+    // Auto-scroll newly activated tab cleanly into view
+    if (last_scrolled_tab_ != tab_) {
+      float x0 = 0.0f;
+      for (int i = 0; i < tab_ && i < int(tabs.size()); ++i)
+        x0 += TextWidth(tabs[i], size::Body + 1) + tab_gap;
+      float tw = (tab_ >= 0 && tab_ < int(tabs.size())) ? TextWidth(tabs[tab_], size::Body + 1) : 0.0f;
+      float sx = ImGui::GetScrollX();
+      float pad = 16 * sc;
+      if (x0 < sx + pad) {
+        ImGui::SetScrollX(std::max(0.0f, x0 - pad));
+      } else if (x0 + tw > sx + W - pad) {
+        ImGui::SetScrollX(std::min(ImGui::GetScrollMaxX(), x0 + tw - W + pad));
+      }
+      last_scrolled_tab_ = tab_;
+    }
+    if (SegmentedTabs("tabs", tabs, &t, row2_h, tab_gap)) {
+      go_to_tab(t);
+    }
+    float sx = ImGui::GetScrollX();
+    float smax = ImGui::GetScrollMaxX();
+    ImGui::EndChild();
+    // Subtle edge fades indicate horizontal scrollability without clutter
+    float fade_w = 24 * sc;
+    ImU32 bg_solid = (col::Canvas & 0x00FFFFFF) | (235u << 24);
+    ImU32 bg_clear = col::Canvas & 0x00FFFFFF;
+    if (sx > 1.0f) {
+      dl->AddRectFilledMultiColor(tabs_pos, {tabs_pos.x + fade_w, tabs_pos.y + row2_h},
+                                  bg_solid, bg_clear, bg_clear, bg_solid);
+    }
+    if (sx < smax - 1.0f) {
+      dl->AddRectFilledMultiColor({tabs_pos.x + W - fade_w, tabs_pos.y}, {tabs_pos.x + W, tabs_pos.y + row2_h},
+                                  bg_clear, bg_solid, bg_solid, bg_clear);
+    }
+  } else {
+    last_scrolled_tab_ = tab_;
+    if (SegmentedTabs("tabs", tabs, &t, row2_h, tab_gap)) {
+      go_to_tab(t);
+    }
   }
 
-  ImGui::SetCursorScreenPos({p.x, p.y + row2 + h + 12 * sc});
+  ImGui::SetCursorScreenPos({p.x, p.y + row2 + row2_h + (narrow_ ? 6 * sc : 8 * sc)});
   float ly = ImGui::GetCursorScreenPos().y;
   ImVec2 wp = ImGui::GetWindowPos();
   dl->AddLine({wp.x, ly}, {wp.x + ImGui::GetWindowWidth(), ly}, col::Line);
-  VSpace(narrow_ ? 12 : 18);
+  VSpace(narrow_ ? 8 : 12);
+}
+
+App::StatusLine App::camera_status() const {
+  if (!cam_checked_ && polling_) return {tr("Checking camera", "正在偵測相機"), col::TextDim, true};
+  if (!cam_checked_) return {"Camera not checked", col::TextFaint, false};
+  if (!cam_connected_) return {tr("No camera", "未連接相機"), col::TextFaint, false};
+  if (!cam_.pre.ok) return {"Unsupported", col::Bad, false};
+  if (cam_.os_running) return {tr("Lightbulb running", "Lightbulb 執行中"), col::Ok, false};
+  return {tr("Camera ready", "相機已就緒"), col::Ok, false};
+}
+
+namespace {
+// Phone bottom bar: five places at most. Diagnostics and Stability testing share "Tools".
+struct NavItem { const char* en; const char* zh; Icon icon; };
+constexpr NavItem kNav[] = {
+    {"Card", "記憶卡", Icon::Card},
+    {"Camera", "相機", Icon::Camera},
+    {"Patches", "修補", Icon::Sliders},
+    {"RAW", "RAW", Icon::Film},
+    {"Tools", "工具", Icon::Pulse},
+};
+const char* page_title(int tab) {
+  const char* titles[] = {tr("SD card", "SD 記憶卡"), tr("Camera", "相機"), tr("Patches", "修補項目"),
+                          tr("RAW video", "RAW 影片"), tr("Diagnostics", "診斷"), tr("Stability testing", "穩定性測試")};
+  return titles[std::clamp(tab, 0, int(std::size(titles)) - 1)];
+}
+int nav_index(int tab) { return tab == TabDev ? TabDiag : tab; }
+}  // namespace
+
+// Phone layout: one row with the page title, the camera status and Settings. The tabs sit at the bottom.
+void App::draw_app_bar() {
+  float sc = ImGui::GetStyle().FontScaleDpi;
+  auto* dl = ImGui::GetWindowDrawList();
+  ImVec2 p = ImGui::GetCursorScreenPos();
+  float W = ImGui::GetContentRegionAvail().x;
+  float ib = 44 * sc;
+  float h = 48 * sc;
+  float close_w = 0;
+#if defined(__linux__) && !defined(__ANDROID__)
+  close_w = ib + 4 * sc;
+#endif
+  float right = p.x + W;
+  float y = p.y + (h - ib) * 0.5f;
+
+  ImGui::SetCursorScreenPos({right - close_w - ib, y});
+  if (IconButton("##settings", Icon::Gear, "Settings (Ctrl+,)", ib)) open_settings();
+  if (close_w > 0) {
+    ImGui::SetCursorScreenPos({right - ib, y});
+    if (IconButton("##close", Icon::Close, "Close window (Ctrl+Q)", ib)) close_clicked_ = true;
+  }
+
+  const char* title = page_title(tab_);
+  if (settings_.show_stability_testing && (tab_ == TabDiag || tab_ == TabDev)) title = tr("Tools", "工具");  // the switch below names the page
+  ImGui::PushFont(fonts().bold, size::Title);
+  float title_w = ImGui::CalcTextSize(title).x;
+  float th = ImGui::GetTextLineHeight();
+  dl->AddText({p.x, p.y + (h - th) * 0.5f}, col::Text, title);
+  ImGui::PopFont();
+
+  // Camera status: a dot, with its words when they fit. Tapping it opens the Camera tab.
+  StatusLine cs = camera_status();
+  ImGui::PushFont(fonts().body, size::Small);
+  float tw = ImGui::CalcTextSize(cs.text.c_str()).x;
+  float dot = 10 * sc;
+  float room = (right - close_w - ib - 6 * sc) - (p.x + title_w + 16 * sc);
+  bool words = room >= dot + 8 * sc + tw + 16 * sc;
+  float chip_w = words ? dot + 8 * sc + tw + 20 * sc : ib;
+  float cx = right - close_w - ib - 4 * sc - chip_w;
+  ImGui::SetCursorScreenPos({cx, y});
+  if (ImGui::InvisibleButton("##status", {chip_w, ib})) go_to_tab(TabStart);
+  if (ImGui::IsItemHovered()) Tooltip("%s%s%s", cs.text.c_str(), cam_error_.empty() ? "" : "\n", cam_error_.c_str());
+  float mid = y + ib * 0.5f;
+  float dx = words ? cx + 10 * sc + dot * 0.5f : cx + ib * 0.5f;
+  if (cs.busy) {
+    float t = float(ImGui::GetTime()) * 6.f;
+    dl->PathArcTo({dx, mid}, dot * 0.5f, t, t + 4.4f, 16);
+    dl->PathStroke(col::TextDim, 0, 2 * sc);
+  } else {
+    dl->AddCircleFilled({dx, mid}, dot * 0.5f, cs.color);
+  }
+  if (words) dl->AddText({dx + dot * 0.5f + 8 * sc, mid - ImGui::GetTextLineHeight() * 0.5f}, cam_connected_ ? col::Text : col::TextDim, cs.text.c_str());
+  ImGui::PopFont();
+
+  ImGui::SetCursorScreenPos({p.x, p.y + h + 4 * sc});
+  float ly = ImGui::GetCursorScreenPos().y;
+  ImVec2 wp = ImGui::GetWindowPos();
+  dl->AddLine({wp.x, ly}, {wp.x + ImGui::GetWindowWidth(), ly}, col::Line);
+  VSpace(10);
+}
+
+// Phone layout: tabs as icons with short labels at the bottom of the screen.
+void App::draw_bottom_nav() {
+  float sc = ImGui::GetStyle().FontScaleDpi;
+  ImVec2 wp = ImGui::GetWindowPos();
+  float ww = ImGui::GetWindowWidth(), wh = ImGui::GetWindowHeight();
+  float y0 = wp.y + wh - nav_h_;
+  auto* dl = ImGui::GetWindowDrawList();
+  // The bar's black runs on under the gesture area, so the screen ends in one piece.
+  ImGuiViewport* mvp = ImGui::GetMainViewport();
+  ImGui::GetBackgroundDrawList()->AddRectFilled({mvp->Pos.x, y0}, {mvp->Pos.x + mvp->Size.x, mvp->Pos.y + mvp->Size.y}, col::Canvas);
+  dl->PushClipRect(wp, {wp.x + ww, wp.y + wh}, false);
+  dl->AddRectFilled({wp.x, y0}, {wp.x + ww, wp.y + wh}, col::Canvas);
+  dl->AddLine({wp.x, y0}, {wp.x + ww, y0}, IM_COL32(48, 48, 48, 255));
+  int n = int(std::size(kNav));
+  float cw = std::min(ww / float(n), 120 * sc);
+  float x0 = wp.x + (ww - cw * float(n)) * 0.5f;
+  bool touch = TouchUi();
+  for (int i = 0; i < n; ++i) {
+    float x = x0 + cw * float(i);
+    ImGui::SetCursorScreenPos({x, y0});
+    ImGui::PushID(i);
+    // On release with a finger, so a swipe that starts on the bar does not switch tabs.
+    if (ImGui::InvisibleButton("##nav", {cw, nav_h_}, touch ? ImGuiButtonFlags(ImGuiButtonFlags_None) : ImGuiButtonFlags(ImGuiButtonFlags_PressedOnClick))) {
+      // Tools opens the tool page used last (Stability testing only while it is switched on).
+      int to = i == TabDiag && settings_.show_stability_testing ? tools_tab_ : i;
+      if (nav_index(tab_) != i) go_to_tab(to);
+    }
+    bool hov = ImGui::IsItemHovered();
+    ImGui::PopID();
+    bool sel = nav_index(tab_) == i;
+    float cx = x + cw * 0.5f;
+    float iy = y0 + 22 * sc;
+    float pw = std::min(28 * sc, cw * 0.5f - 6 * sc);
+    if (sel) dl->AddRectFilled({cx - pw, iy - 14 * sc}, {cx + pw, iy + 14 * sc}, accent_alpha(46), 14 * sc);
+    else if (hov) dl->AddRectFilled({cx - pw, iy - 14 * sc}, {cx + pw, iy + 14 * sc}, IM_COL32(255, 255, 255, 14), 14 * sc);
+    ImU32 c = sel ? col::Text : col::TextDim;
+    DrawIcon(dl, kNav[i].icon, {cx, iy}, 20 * sc, c);
+    ImGui::PushFont(sel ? fonts().bold : fonts().body, 12.f);
+    ImVec2 ts = ImGui::CalcTextSize(tr(kNav[i].en, kNav[i].zh));
+    dl->AddText({cx - ts.x * 0.5f, iy + 18 * sc}, c, tr(kNav[i].en, kNav[i].zh));
+    ImGui::PopFont();
+  }
+  dl->PopClipRect();
 }
 
 void App::draw_demo_banner() {
@@ -436,21 +717,19 @@ void App::draw_demo_banner() {
   ImGui::TextUnformatted(tr("Demo mode", "展示模式"));
   ImGui::PopFont();
   ImGui::PopStyleColor();
-  const char* msg = narrow_ ? tr("Simulated camera and card.", "模擬相機與記憶卡。")
-                            : tr("Simulated camera and SD card. Nothing real is touched.", "模擬相機與 SD 記憶卡，不會更動任何實際裝置。");
+  const char* msg = narrow_ ? tr("Simulated camera and card.", "模擬相機與記憶卡。") : tr("Simulated camera and SD card. Nothing real is touched.", "模擬相機與 SD 記憶卡，不會更動任何實際裝置。");
   if (!compact_) {
     Flow(ImGui::CalcTextSize(msg).x);
     ImGui::AlignTextToFramePadding();
     TextDim("%s", msg);
   }
-  const char* leave_lbl = tr("Leave demo mode", "離開展示模式");
-  float bw = ButtonWidth(leave_lbl);
+  float bw = ButtonWidth(tr("Leave demo mode", "離開展示模式"));
   float right_edge = RightEdge();
   if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + bw <= right_edge) {
     ImGui::SameLine();
     RightAlign(bw);
   }
-  if (SecondaryButton(leave_lbl)) {
+  if (SecondaryButton(tr("Leave demo mode", "離開展示模式"))) {
     set_demo_mode(false);
   }
   ImGui::EndChild();
@@ -459,12 +738,46 @@ void App::draw_demo_banner() {
   VSpace(10);
 }
 
+std::string App::footer_quick_action() {
+  std::string quick;
+  if (tab_ == TabPatches && !busy() && !top_action_visible_) {  // only once the big button scrolled away
+    if (patch_target_ == 0 && cam_connected_ && cam_.pre.ok) {
+      size_t n = pending_changes().size() + size_t(pending_modes());
+      if (n) quick = compact_ ? "Apply " + std::to_string(n) : "Apply " + std::to_string(n) + (n == 1 ? " change" : " changes");
+    } else if (patch_target_ == 1 && selected_card()) {
+      quick = compact_ ? tr("Save", "儲存") : tr("Save to SD card", "儲存至 SD 記憶卡");
+    }
+  }
+  return quick;
+}
+
+bool App::outcome_showing(const std::optional<JobOutcome>& oc) const {
+  return oc && oc->seq != dismissed_outcome_ && !(oc->ok && oc->title == tr("Looking for SD cards", "正在搜尋 SD 記憶卡")) &&
+         (!oc->ok || Clock::now() - outcome_seen_ < 5s);
+}
+
+// Phone: the status row only appears when it has something to say (the app bar shows the camera).
+bool App::footer_has_news() {
+  if (show_activity_) return true;
+  auto v = jobs_.view();
+  if (v.busy && !v.quiet) return true;
+  auto oc = jobs_.last_outcome();
+  if (oc && oc->seq != outcome_seen_seq_) return true;  // new: let draw_footer time it
+  if (outcome_showing(oc)) return true;
+  if (tab_ == TabSd && scanning_ && !cards_scanned_) return true;
+  return !footer_quick_action().empty();
+}
+
 void App::draw_footer() {
   float sc = ImGui::GetStyle().FontScaleDpi;
   auto* dl = ImGui::GetWindowDrawList();
   ImVec2 wp = ImGui::GetWindowPos();
   float y = ImGui::GetCursorScreenPos().y;
-  dl->AddLine({wp.x, y}, {wp.x + ImGui::GetWindowWidth(), y}, col::Line);
+  // A visible edge where the scrolling page ends, plus a short fade so cards do not end in a cut.
+  float fade = 14 * sc;
+  dl->AddRectFilledMultiColor({wp.x, y - fade}, {wp.x + ImGui::GetWindowWidth(), y}, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
+                              IM_COL32(0, 0, 0, 220), IM_COL32(0, 0, 0, 220));
+  dl->AddLine({wp.x, y}, {wp.x + ImGui::GetWindowWidth(), y}, IM_COL32(48, 48, 48, 255));
   VSpace(12);
 
   auto v = jobs_.view();
@@ -472,21 +785,9 @@ void App::draw_footer() {
   if (oc && oc->seq != outcome_seen_seq_) { outcome_seen_seq_ = oc->seq; outcome_seen_ = Clock::now(); }
 
   // Right side first (measured), so the status text on the left can be clipped to what's left.
-  const char* lbl = show_activity_ ? (compact_ ? tr("Hide log", "隱藏日誌") : tr("Hide activity", "隱藏活動紀錄"))
-                                   : (compact_ ? tr("Log", "日誌") : tr("Activity", "活動紀錄"));
+  const char* lbl = show_activity_ ? tr("Hide activity", "隱藏活動紀錄") : tr("Activity", "活動紀錄");
   float act_w = ButtonWidth(lbl);
-  std::string quick;
-  if (tab_ == TabPatches && !busy() && !top_action_visible_) {  // only once the big button scrolled away
-    if (patch_target_ == 0 && cam_connected_ && cam_.pre.ok) {
-      size_t n = pending_changes().size() + size_t(pending_modes());
-      if (n) {
-        if (is_zh()) quick = compact_ ? "套用 " + std::to_string(n) : "套用 " + std::to_string(n) + " 項變更";
-        else quick = compact_ ? "Apply " + std::to_string(n) : "Apply " + std::to_string(n) + (n == 1 ? " change" : " changes");
-      }
-    } else if (patch_target_ == 1 && selected_card()) {
-      quick = compact_ ? tr("Save", "儲存") : tr("Save to SD card", "儲存至 SD 記憶卡");
-    }
-  }
+  std::string quick = footer_quick_action();
   float quick_w = quick.empty() ? 0 : ButtonWidth(quick.c_str()) + 12 * sc;
   float row_x = ImGui::GetCursorPosX();
   float row_sx = ImGui::GetCursorScreenPos().x;
@@ -511,10 +812,9 @@ void App::draw_footer() {
     if (std::string tm = busy_timing(v, false); !tm.empty()) t += "  " + tm;
     clipped_text(t, col::Text);
     if (ImGui::IsItemHovered()) Tooltip("%s\n%s\n%s", v.title.c_str(), v.stage.c_str(), busy_timing(v, true).c_str());
-    const char* cancel_lbl = tr("Cancel", "取消");
     if (v.fraction >= 0 && !narrow_) {
       float bar = 160 * sc;
-      if (ImGui::GetItemRectMax().x + 16 * sc + bar < row_sx + left_max - (v.cancellable ? ButtonWidth(cancel_lbl) + 16 * sc : 0)) {
+      if (ImGui::GetItemRectMax().x + 16 * sc + bar < row_sx + left_max - (v.cancellable ? ButtonWidth(tr("Cancel", "取消")) + 16 * sc : 0)) {
         ImGui::SameLine(0, 16 * sc);
         float cy = ImGui::GetCursorPosY();
         ImGui::SetCursorPosY(cy + fh * 0.5f - 3 * sc);
@@ -524,41 +824,49 @@ void App::draw_footer() {
     }
     if (v.cancellable) {
       ImGui::SameLine(0, 16 * sc);
-      if (SecondaryButton(cancel_lbl)) jobs_.cancel();
+      if (SecondaryButton(tr("Cancel", "取消"))) jobs_.cancel();
     }
-  } else if (oc && oc->seq != dismissed_outcome_ && (!oc->ok || Clock::now() - outcome_seen_ < 8s)) {
+  } else if (outcome_showing(oc)) {
     Dot(oc->ok ? col::Ok : col::Bad, 5);
     ImGui::SameLine(0, 10 * sc);
     std::string first = oc->message.substr(0, oc->message.find('\n'));
-    std::string t;
-    if (is_zh()) t = oc->ok ? oc->title + " - 完成" : oc->title + " 失敗：" + first;
-    else t = oc->ok ? oc->title + " - done" : oc->title + " failed: " + first;
+    std::string t = oc->ok ? oc->title + " - done" : oc->title + " failed: " + first;
     clipped_text(t, oc->ok ? col::Text : col::Bad);
     bool just_copied = Clock::now() - copied_at_ < 2s && copied_what_ == "error";
     if (ImGui::IsItemHovered())
-      Tooltip("%s\n\n%s", oc->details().c_str(),
-              oc->ok ? tr("(click to dismiss)", "（點擊關閉提示）") : tr("(click to copy these details)", "（點擊複製詳細資訊）"));
+      Tooltip("%s\n\n%s", oc->details().c_str(), oc->ok ? tr("(click to dismiss)", "（點擊關閉提示）") : tr("(click to copy these details)", "（點擊複製詳細資訊）"));
     if (ImGui::IsItemClicked()) {
       if (oc->ok) dismissed_outcome_ = oc->seq;
       else copy_text(oc->details(), "error");
     }
+    float dw = 0;
     // Room permitting: Copy (failures only) and Dismiss. Measure both before drawing either.
     const char* copy_lbl = just_copied ? tr("Copied", "已複製") : tr("Copy", "複製");
-    const char* dismiss_lbl = tr("Dismiss", "關閉");
-    float cw = oc->ok ? 0.f : ImGui::CalcTextSize(copy_lbl).x + 14 * sc;
-    float dw = ImGui::CalcTextSize(dismiss_lbl).x;
+    float cw = oc->ok ? 0.f : ImGui::CalcTextSize(copy_lbl).x + 34 * sc;
     if (!oc->ok && ImGui::GetItemRectMax().x + cw <= row_sx + left_max) {
       ImGui::SameLine(0, 14 * sc);
       ImGui::AlignTextToFramePadding();
-      if (LinkButton(copy_lbl)) copy_text(oc->details(), "error");
+      if (LinkButton(copy_lbl, Icon::Copy)) copy_text(oc->details(), "error");
     }
-    if (ImGui::GetItemRectMax().x + 14 * sc + dw <= row_sx + left_max) {
-      ImGui::SameLine(0, 14 * sc);
-      ImGui::AlignTextToFramePadding();
-      if (LinkButton(dismiss_lbl)) dismissed_outcome_ = oc->seq;
+    // Successes go away by themselves; failures stay until dismissed.
+    if (!oc->ok && ImGui::GetItemRectMax().x + 14 * sc + dw + 24 * sc <= row_sx + left_max) {
+      ImGui::SameLine(0, 10 * sc);
+      if (IconButton("##dismiss", Icon::Close, tr("Dismiss", "關閉"), fh)) dismissed_outcome_ = oc->seq;
     }
+  } else if (tab_ == TabSd && scanning_ && !cards_scanned_) {
+    Spinner(7);
+    ImGui::SameLine(0, 10 * sc);
+    clipped_text("Looking for cards", col::TextDim);
+  } else if (camera_status().busy && tab_ != TabSd) {
+    Spinner(7);
+    ImGui::SameLine(0, 10 * sc);
+    clipped_text(tr("Checking camera", "正在偵測相機"), col::TextDim);
   } else {
-    Dot(col::TextFaint, 4);
+    // Subtle hollow ring so "Ready" never looks like the disconnected "No camera" dot
+    ImVec2 rp = ImGui::GetCursorScreenPos();
+    float rr = 4.0f * sc;
+    ImGui::GetWindowDrawList()->AddCircle({rp.x + rr, rp.y + fh * 0.5f}, rr, col::Ok, 16, 1.4f * sc);
+    ImGui::Dummy({rr * 2, fh});
     ImGui::SameLine(0, 10 * sc);
     clipped_text(tr("Ready", "就緒"), col::TextDim);
   }
@@ -574,6 +882,7 @@ void App::draw_footer() {
     ImGui::SameLine(0, 12 * sc);
   }
   if (SecondaryButton(lbl)) show_activity_ = !show_activity_;
+  footer_row_bottom_ = ImGui::GetItemRectMax().y;
 
   if (show_activity_) draw_activity();
 }
@@ -586,7 +895,7 @@ void App::draw_activity() {
   {
     bool copied_all = Clock::now() - copied_at_ < 2s && copied_what_ == "log";
     if (LinkButton(copied_all ? tr("Copied", "已複製") : tr("Copy log", "複製日誌"))) copy_text(ActivityLog::get().text(), "log");
-    if (ImGui::IsItemHovered()) Tooltip("%s", tr("Copy every line below, with date and level", "複製下方所有日誌（含日期與等級）"));
+    if (ImGui::IsItemHovered()) Tooltip(tr("Copy every line below, with date and level", "複製下方所有日誌（含日期與等級）"));
 #ifndef __ANDROID__  // no file manager to show it in
     auto lf = ActivityLog::get().file();
     if (!lf.empty()) {
@@ -596,7 +905,7 @@ void App::draw_activity() {
     }
 #endif
   }
-  ImGui::BeginChild("##activity", {0, 0}, ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+  ImGui::BeginChild("##activity", {0, -nav_reserve_}, ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
   ImGui::PushFont(fonts().mono, size::Small);
   uint64_t ver = ActivityLog::get().version();
   bool log_changed = ver != activity_ver_;
@@ -633,37 +942,57 @@ void App::draw_activity() {
 }
 
 void App::draw_settings() {
-  if (show_settings_ && !confirm_ && !ImGui::IsPopupOpen("Settings")) ImGui::OpenPopup("Settings");
+  if (show_settings_ && !confirm_ && !ImGui::IsPopupOpen("###settings")) ImGui::OpenPopup("###settings");
   float sc = ImGui::GetStyle().FontScaleDpi;
-  ImVec2 vps = ImGui::GetMainViewport()->WorkSize;
-  float mw = std::min(600 * sc, vps.x - 24 * sc);
-  ImGui::SetNextWindowSize({mw, 0});
-  ImGui::SetNextWindowSizeConstraints({mw, 0}, {mw, vps.y - 24 * sc});
-  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetWorkCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+  ImGuiViewport* mvp = ImGui::GetMainViewport();
+  ImVec2 vps = mvp->WorkSize;
+  // A phone gets a full-screen page; a desktop window a dialog.
+  bool page = bottom_nav_;
+  float mw = page ? vps.x : std::min(600 * sc, vps.x - 24 * sc);
+  if (page) {
+    ImGui::SetNextWindowPos(mvp->WorkPos);
+    ImGui::SetNextWindowSize(vps);
+  } else {
+    ImGui::SetNextWindowSize({mw, 0});
+    ImGui::SetNextWindowSizeConstraints({mw, 0}, {mw, vps.y - 24 * sc});
+    ImGui::SetNextWindowPos(mvp->GetWorkCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+  }
   bool tight = mw < 480 * sc;
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, tight ? ImVec2{16 * sc, 16 * sc} : ImVec2{28 * sc, 24 * sc});
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18 * sc);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.f);
-  if (ImGui::BeginPopupModal("Settings", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar)) {
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, tight ? ImVec2{16 * sc, 12 * sc} : ImVec2{28 * sc, 24 * sc});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, page ? 0.f : 18 * sc);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, page ? 0.f : 1.f);
+  if (page) ImGui::PushStyleColor(ImGuiCol_PopupBg, col::Canvas);
+  bool opened = ImGui::BeginPopupModal("###settings", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar);
+  if (page) ImGui::PopStyleColor();
+  if (opened) {
+    // Changes apply as they are made, so there is nothing to confirm: the way out is the
+    // close button at the top (or Esc / Back), not a "Done" that looks like Save.
+    float cb = TouchSize(ImGui::GetFrameHeight() / sc);
+    float hy = ImGui::GetCursorPosY();
+    ImGui::PushFont(fonts().bold, size::Title);
+    float th = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    ImGui::SetCursorPosY(hy + (cb - th) * 0.5f);
     Title(tr("Settings", "設定"));
+    ImGui::SameLine();
+    RightAlign(cb);
+    ImGui::SetCursorPosY(hy);
+    bool close = IconButton("##settings_close", Icon::Close, "Close (Esc)", cb);
+    TextSmallDim(tr("Changes apply right away.", "變更會立即生效。"));
     VSpace(8);
-    // Form scrolls inside a child so Close/Save stay pinned on short windows.
     const ImGuiStyle& st = ImGui::GetStyle();
-    float footer_h = ImGui::GetFrameHeight() + (tight ? 10 : 18) * sc + st.ItemSpacing.y;
-    float max_form = vps.y - 24 * sc - st.WindowPadding.y * 2 - ImGui::GetCursorPosY() - footer_h;
-    float form_h = settings_form_h_ > 0 ? std::min(settings_form_h_, std::max(120 * sc, max_form)) : std::max(120 * sc, max_form);
+    float max_form = std::max(160 * sc, (page ? vps.y : vps.y - 48 * sc) - st.WindowPadding.y * 2 - ImGui::GetCursorPosY());
+    float form_h = page ? max_form : settings_form_h_ > 0 ? std::min(settings_form_h_ + 12 * sc, max_form) : max_form;
     ImGui::BeginChild("##settings_form", {0, form_h}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
 
     SectionLabel(tr("CAMERA AND BUILD", "相機與建置"));
     bool demo = settings_.demo_mode;
-    if (Check(tr("Demo mode", "展示模式"), &demo)) set_demo_mode(demo);
-    TextSmallWrappedDim("%s", tr("Simulates the camera and an SD card so you can try everything safely.",
-                                 "模擬相機與 SD 記憶卡，讓您可以安全地試用所有功能。"));
+    if (SwitchRow(tr("Demo mode", "展示模式"), &demo)) set_demo_mode(demo);
+    TextSmallWrappedDim(tr("Simulates the camera and an SD card so you can try everything safely.", "模擬相機與 SD 記憶卡，讓您可以安全地試用所有功能。"));
     VSpace(8);
 #ifndef __ANDROID__
     ImGui::TextUnformatted(tr("Lightbulb folder", "Lightbulb 專案資料夾"));
-    TextSmallWrappedDim("%s", tr("Your checkout containing s5ii_os/. Optional: needed to build BULB.TXT and to use your own rig.py.",
-                                 "包含 s5ii_os/ 的本機程式碼資料夾（選填：僅在自行編譯 BULB.TXT 或使用自訂 rig.py 時需要）。"));
+    TextSmallWrappedDim("Your checkout containing s5ii_os/. Optional: needed to build BULB.TXT or run your local rig.py script.");
     float bw = 110 * sc;
     bool stack = ImGui::GetContentRegionAvail().x < 380 * sc;
     ImGui::SetNextItemWidth(stack ? -1 : -bw - ImGui::GetStyle().ItemSpacing.x);
@@ -685,18 +1014,49 @@ void App::draw_settings() {
         live_check_key_ = key;
         live_check_at_ = Clock::now();
       }
-      if (live_check_error_.empty()) TextColored(col::Ok, "%s", tr("Found s5ii_os/tools", "已找到 s5ii_os/tools"));
+      if (live_check_error_.empty()) TextColored(col::Ok, tr("Found s5ii_os/tools", "已找到 s5ii_os/tools"));
       else TextColored(col::Warn, "%s", live_check_error_.c_str());
     }
     VSpace(10);
 #endif
 
     SectionLabel(tr("APPEARANCE", "外觀"));
-    bool any_combo_open = false;
+    {  // label on the left, its value (and Reset) on the right
+      char kb[48];
+      std::snprintf(kb, sizeof kb, "%.0f K%s", settings_.accent_kelvin,
+                    std::fabs(settings_.accent_kelvin - 6500.f) < 60.f ? " · Monochrome" : "");
+      bool can_reset = std::fabs(settings_.accent_kelvin - kKelvinDefault) > 1.f;
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted("Accent color");
+      ImGui::SameLine();
+      float vw = ImGui::CalcTextSize(kb).x;
+      float rw = can_reset ? ImGui::GetTextLineHeight() * 0.9f + 10 * sc + ImGui::CalcTextSize(tr("Reset", "重設")).x + 16 * sc : 0.f;
+      RightAlign(vw + rw);
+      if (can_reset) {
+        if (LinkButton(tr("Reset", "重設"), Icon::Refresh)) {
+          settings_.accent_kelvin = kKelvinDefault;
+          set_accent_kelvin(kKelvinDefault);
+          save_settings();
+        }
+        ImGui::SameLine(0, 16 * sc);
+      }
+      ImGui::AlignTextToFramePadding();
+      ImGui::PushStyleColor(ImGuiCol_Text, col::TextDim);
+      ImGui::TextUnformatted(kb);
+      ImGui::PopStyleColor();
+    }
+    if (KelvinSlider("##kelvin", &settings_.accent_kelvin)) set_accent_kelvin(settings_.accent_kelvin);
+    if (ImGui::IsItemDeactivatedAfterEdit()) save_settings();
+    TextSmallDim(tr("Warm", "暖色"));
+    ImGui::SameLine();
+    ImGui::PushFont(fonts().body, size::Small);
+    RightAlign(ImGui::CalcTextSize(tr("Cool", "冷色")).x);
+    ImGui::PopFont();
+    TextSmallDim(tr("Cool", "冷色"));
+    VSpace(4);
     ImGui::TextUnformatted(tr("Interface language", "介面語言"));
     ImGui::SetNextItemWidth(-1);
     bool lang_open = ImGui::BeginCombo("##lang", is_zh() ? "繁體中文" : "English");
-    any_combo_open |= lang_open;
     if (lang_open) {
       if (ImGui::Selectable("繁體中文", is_zh())) {
         set_lang(Lang::ZhTw);
@@ -712,47 +1072,22 @@ void App::draw_settings() {
       }
       ImGui::EndCombo();
     }
-    VSpace(6);
-
-    char kb[64];
-    if (is_zh()) std::snprintf(kb, sizeof kb, "強調色溫   %.0f K", settings_.accent_kelvin);
-    else std::snprintf(kb, sizeof kb, "Accent color   %.0f K", settings_.accent_kelvin);
-    ImGui::TextUnformatted(kb);
-    if (std::fabs(settings_.accent_kelvin - kKelvinDefault) > 1.f) {
-      const char* reset_lbl = tr("Reset", "重設");
-      ImGui::SameLine();
-      RightAlign(ImGui::CalcTextSize(reset_lbl).x);
-      if (LinkButton(reset_lbl)) {
-        settings_.accent_kelvin = kKelvinDefault;
-        set_accent_kelvin(kKelvinDefault);
-        save_settings();
-      }
-    }
-    if (KelvinSlider("##kelvin", &settings_.accent_kelvin)) set_accent_kelvin(settings_.accent_kelvin);
-    if (ImGui::IsItemDeactivatedAfterEdit()) save_settings();
-    TextSmallDim("%s", tr("Warm", "暖色"));
-    ImGui::SameLine();
-    const char* cool_lbl = tr("Cool", "冷色");
-    ImGui::PushFont(fonts().body, size::Small);
-    RightAlign(ImGui::CalcTextSize(cool_lbl).x);
-    ImGui::PopFont();
-    TextSmallDim("%s", cool_lbl);
-    VSpace(4);
+    VSpace(8);
     ImGui::TextUnformatted(tr("Interface size", "介面縮放比例"));
-    char cur[48];
-    if (settings_.ui_scale <= 0) std::snprintf(cur, sizeof cur, "%s", tr("Follow display", "跟隨系統顯示"));
+    char cur[32];
+    if (settings_.ui_scale <= 0) std::snprintf(cur, sizeof cur, tr("Follow display", "跟隨系統顯示"));
     else std::snprintf(cur, sizeof cur, "%.0f%%", settings_.ui_scale * 100);
     ImGui::SetNextItemWidth(-1);
-    bool scale_open = ImGui::BeginCombo("##scale", cur);
-    any_combo_open |= scale_open;
-    if (scale_open) {
-#ifdef __ANDROID__
+    bool combo_open = ImGui::BeginCombo("##scale", cur);
+    bool combo_was_open = std::exchange(settings_combo_open_, combo_open || lang_open);  // Esc closes only the list
+    if (combo_open) {
+      #ifdef __ANDROID__
       for (float v : {0.f, 0.8f, 0.9f, 1.1f, 1.25f}) {  // more does not fit a phone
 #else
       for (float v : {0.f, 0.75f, 0.9f, 1.f, 1.1f, 1.25f, 1.5f, 1.75f, 2.f, 2.5f}) {
 #endif
-        char l[48];
-        if (v <= 0) std::snprintf(l, sizeof l, "%s", tr("Follow display", "跟隨系統顯示"));
+        char l[32];
+        if (v <= 0) std::snprintf(l, sizeof l, tr("Follow display", "跟隨系統顯示"));
         else std::snprintf(l, sizeof l, "%.0f%%", v * 100);
         if (ImGui::Selectable(l, std::fabs(settings_.ui_scale - v) < 0.01f)) {
           settings_.ui_scale = v;
@@ -762,17 +1097,35 @@ void App::draw_settings() {
       }
       ImGui::EndCombo();
     }
-    bool combo_was_open = std::exchange(settings_combo_open_, any_combo_open);  // Esc closes only the list
     VSpace(10);
 
     draw_update_settings();
     VSpace(10);
+    if (bottom_nav_) {  // the phone layout has no Activity button
+      if (LinkButton(show_activity_ ? "Hide activity log" : "Show activity log", Icon::Pulse)) {
+        show_activity_ = !show_activity_;
+        commit_settings_fields();
+        show_settings_ = false;
+        ImGui::CloseCurrentPopup();
+      }
+      VSpace(8);
+    }
 
-    if (ImGui::CollapsingHeader(tr("Developer###developer", "開發者選項###developer"))) {
+    ImVec2 sep = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddLine(sep, {sep.x + ImGui::GetContentRegionAvail().x, sep.y}, col::Line);
+    VSpace(2);
+    if (DisclosureRow("Developer", &settings_dev_open_)) {
       VSpace(4);
+      bool show_st = settings_.show_stability_testing;
+      if (SwitchRow(tr("Show Stability testing tab", "顯示穩定性測試分頁"), &show_st)) {
+        settings_.show_stability_testing = show_st;
+        if (!show_st && tab_ == TabDev) go_to_tab(TabSd);
+        save_settings();
+      }
+      TextSmallWrappedDim(tr("Adds the Stability testing tab for guided bench verification and report export.", "加入穩定性測試分頁，可依步驟驗證並匯出報告。"));
+      VSpace(8);
       ImGui::TextUnformatted(tr("BULB.TXT override", "自訂 BULB.TXT 路徑"));
-      TextSmallWrappedDim("%s", tr("Leave empty to use your own build in s5ii_os/build, or else the newest release from GitHub.",
-                                   "留空則優先使用 s5ii_os/build 中的建置檔，否則自動使用 GitHub 最新發行版。"));
+      TextSmallWrappedDim(tr("Leave empty to use your own build in s5ii_os/build, or else the newest release from GitHub.", "留空則優先使用 s5ii_os/build 中的建置檔，否則自動使用 GitHub 最新發行版。"));
       ImGui::SetNextItemWidth(-1);
       ImGui::InputTextWithHint("##bulb", "path/to/BULB.TXT", bulb_buf_, sizeof bulb_buf_);
       if (ImGui::IsItemDeactivatedAfterEdit()) commit_settings_fields();
@@ -780,18 +1133,16 @@ void App::draw_settings() {
       VSpace(6);
       ImGui::TextUnformatted("Python");
       if (platform::native_usb_available())
-        TextSmallWrappedDim("%s", tr("USB is built in. With a Lightbulb folder set, Python runs its rig.py for starting and the ISP audit; without one, the built-in versions are used.",
-                                     "已內建原生 USB 支援。若已設定 Lightbulb 資料夾，將透過 Python 執行 rig.py 進行啟動與 ISP 檢測；未設定則使用內建版本。"));
+        TextSmallWrappedDim(tr("USB is built in. With a Lightbulb folder set, Python runs its rig.py for starting and the ISP audit; without one, the built-in versions are used.", "已內建原生 USB 支援。若已設定 Lightbulb 資料夾，將透過 Python 執行 rig.py 進行啟動與 ISP 檢測；未設定則使用內建版本。"));
       else
-        TextSmallWrappedDim("%s", tr("This build has no native USB, so Python runs the USB helper (needs pyusb) and rig.py.",
-                                     "此版本未包含原生 USB，將透過 Python 執行 USB 輔助工具（需要 pyusb）與 rig.py。"));
+        TextSmallWrappedDim(tr("This build has no native USB, so Python runs the USB helper (needs pyusb) and rig.py.", "此版本未包含原生 USB，將透過 Python 執行 USB 輔助工具（需要 pyusb）與 rig.py。"));
       ImGui::SetNextItemWidth(-1);
       ImGui::InputText("##py", python_buf_, sizeof python_buf_);
       if (ImGui::IsItemDeactivatedAfterEdit()) commit_settings_fields();
       if (platform::native_usb_available()) {
         VSpace(4);
         bool py = settings_.python_usb;
-        if (Check(tr("Use the Python USB helper instead", "改用 Python USB 輔助工具"), &py)) {
+        if (SwitchRow(tr("Use the Python USB helper instead", "改用 Python USB 輔助工具"), &py)) {
           settings_.python_usb = py;
           save_settings();
           reset_camera();
@@ -804,14 +1155,9 @@ void App::draw_settings() {
     settings_form_h_ = form_now;
     ImGui::EndChild();
 
-    VSpace(tight ? 10 : 18);
-    float w = std::min(130 * sc, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
-    TextSmallDim("%s", tr("Changes apply right away.", "變更會立即生效。"));
-    ImGui::SameLine();
-    RightAlign(w);
     bool esc = ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsAnyItemActive() && !combo_was_open &&
                ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows | ImGuiFocusedFlags_NoPopupHierarchy);
-    if (PrimaryButton(tr("Done", "完成"), {w, 0}) || esc || (back_pressed_ && !any_combo_open)) {
+    if (close || esc || (back_pressed_ && !combo_open)) {
       commit_settings_fields();
       show_settings_ = false;
       ImGui::CloseCurrentPopup();
@@ -851,7 +1197,10 @@ void App::commit_settings_fields() {
 }
 
 void App::go_to_tab(int t) {
+  if (tab_ == TabRaw && t != TabRaw && raw_playing_) raw_set_playing(false);
+  if (t == TabDev && !settings_.show_stability_testing) t = TabDiag;
   tab_ = t;
+  if (t == TabDiag || t == TabDev) tools_tab_ = t;
   if (t != TabSd) last_poll_ = {};  // refresh right away
   if (t == TabSd || (t == TabPatches && patch_target_ == 1) || (t == TabDiag && diag_tab_ == 1))
     last_scan_ = {};
@@ -872,10 +1221,9 @@ void App::draw_confirm() {
     TextWrappedDim("%s", confirm_->text.c_str());
     VSpace(6);
     float gap = ImGui::GetStyle().ItemSpacing.x;
-    const char* cancel_lbl = tr("Cancel", "取消");
-    float yes = ButtonWidth(confirm_->button.c_str(), 110 * sc), no = ButtonWidth(cancel_lbl, 110 * sc);
+    float yes = ButtonWidth(confirm_->button.c_str(), 110 * sc), no = 110 * sc;
     RightAlign(yes + gap + no);
-    if (SecondaryButton(cancel_lbl, {no, 0}) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || back_pressed_) {
+    if (SecondaryButton(tr("Cancel", "取消"), {no, 0}) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || back_pressed_) {
       if (confirm_->cancel) confirm_->cancel();
       confirm_.reset();
       ImGui::CloseCurrentPopup();
@@ -896,28 +1244,52 @@ void App::draw_confirm() {
 // Result of the last command, shown on the tab it was started from.
 void App::draw_tool_out() {
   if (!tool_out_ || tool_out_->tab != tab_) return;
+  float sc = ImGui::GetStyle().FontScaleDpi;
+  // A camera result outlives the camera: once it is unplugged, show it as history (no live
+  // green dot) so it never contradicts "No camera" right above it.
+  bool stale = tool_out_->tab != TabSd && cam_checked_ && !cam_connected_;
+  std::string when = format_time(tool_out_->at).substr(0, 5);  // HH:MM
   VSpace(8);
   BeginCard("##toolout");
-  Dot(tool_out_->ok ? col::Ok : col::Bad, 5, false);
-  ImGui::SameLine();
-  ImGui::PushFont(fonts().bold, 0);
-  ImGui::TextUnformatted(tool_out_->title.c_str());
-  ImGui::PopFont();
-  ImGui::SameLine();
+  bool can_copy = !tool_out_->text.empty();
   bool copied = Clock::now() - copied_at_ < 2s && copied_what_ == "toolout";
   const char* copy_lbl = copied ? tr("Copied", "已複製") : tr("Copy", "複製");
-  const char* clear_lbl = tr("Clear", "清除");
-  float sc = ImGui::GetStyle().FontScaleDpi;
-  bool can_copy = !tool_out_->text.empty();
-  RightAlign(ImGui::CalcTextSize(clear_lbl).x + (can_copy ? ImGui::CalcTextSize(copy_lbl).x + 16 * sc : 0.f));
-  if (can_copy) {
-    if (LinkButton(copy_lbl)) copy_text(tool_out_->title + "\n" + tool_out_->text + "\n", "toolout");
-    ImGui::SameLine(0, 16 * sc);
+  float fh = ImGui::GetFrameHeight();
+  // Clear is an icon at the far right, Copy a labeled link well away from it.
+  float clear_w = fh;
+  float copy_w = can_copy ? ImGui::GetTextLineHeight() * 0.9f + 10 * sc + ImGui::CalcTextSize(copy_lbl).x : 0.f;
+  float right_w = clear_w + (can_copy ? copy_w + 28 * sc : 0.f);
+  float title_max = ImGui::GetContentRegionAvail().x - right_w - 12 * sc;
+  ImGui::BeginGroup();
+  if (!stale) {
+    Dot(tool_out_->ok ? col::Ok : col::Bad, 5);
+    ImGui::SameLine();
   }
-  bool clear = LinkButton(clear_lbl);
+  ImGui::AlignTextToFramePadding();
+  std::string head = (stale ? "Last output: " : "") + tool_out_->title;
+  ImGui::PushFont(fonts().bold, 0);
+  head = Ellipsize(head.c_str(), std::max(40 * sc, title_max - ImGui::CalcTextSize(" · 00:00").x - (stale ? 0 : 20 * sc)));
+  ImGui::PushStyleColor(ImGuiCol_Text, stale ? col::TextDim : col::Text);
+  ImGui::TextUnformatted(head.c_str());
+  ImGui::PopStyleColor();
+  ImGui::PopFont();
+  ImGui::SameLine(0, 0);
+  ImGui::PushStyleColor(ImGuiCol_Text, col::TextFaint);
+  ImGui::Text(" · %s", when.c_str());
+  ImGui::PopStyleColor();
+  ImGui::EndGroup();
+  if (ImGui::IsItemHovered()) Tooltip("%s at %s", tool_out_->title.c_str(), format_time(tool_out_->at).c_str());
+  ImGui::SameLine();
+  RightAlign(right_w);
+  if (can_copy) {
+    if (LinkButton(copy_lbl, Icon::Copy)) copy_text(tool_out_->title + "\n" + tool_out_->text + "\n", "toolout");
+    ImGui::SameLine(0, 28 * sc);
+  }
+  bool clear = IconButton("##clear_out", Icon::Close, tr("Clear", "清除"), fh);
   if (!tool_out_->text.empty()) {
+    VSpace(2);
     ImGui::PushFont(fonts().mono, size::Small);
-    ImGui::PushStyleColor(ImGuiCol_Text, col::TextDim);
+    ImGui::PushStyleColor(ImGuiCol_Text, stale ? col::TextFaint : col::TextDim);
     ImGui::TextWrapped("%s", tool_out_->text.c_str());
     ImGui::PopStyleColor();
     ImGui::PopFont();
@@ -944,8 +1316,7 @@ void App::draw_busy_card() {
   }
   if (std::string tm = busy_timing(v, true); !tm.empty()) TextSmallWrappedDim("%s", tm.c_str());
   VSpace(4);
-  float frac = v.fraction >= 0 ? v.fraction : float(0.15 + 0.70 * (0.5 + 0.5 * std::sin(ImGui::GetTime() * 3.0)));
-  Progress(frac, {ImGui::GetContentRegionAvail().x, 8 * sc});
+  Progress(v.fraction, {ImGui::GetContentRegionAvail().x, 8 * sc});
   if (v.cancellable) {
     VSpace(4);
     if (SecondaryButton(tr("Cancel", "取消"))) jobs_.cancel();
@@ -964,31 +1335,15 @@ std::string App::busy_timing(const JobRunner::View& v, bool long_form) const {
   using namespace std::chrono;
   auto secs = [](milliseconds d) {
     long long s = duration_cast<seconds>(d).count();
-    char b[48];
-    if (is_zh()) {
-      if (s < 60) std::snprintf(b, sizeof b, "%lld 秒", s);
-      else std::snprintf(b, sizeof b, "%lld 分 %02lld 秒", s / 60, s % 60);
-    } else {
-      if (s < 60) std::snprintf(b, sizeof b, "%lld s", s);
-      else std::snprintf(b, sizeof b, "%lld min %02lld s", s / 60, s % 60);
-    }
+    char b[32];
+    if (s < 60) std::snprintf(b, sizeof b, "%lld s", s);
+    else std::snprintf(b, sizeof b, "%lld min %02lld s", s / 60, s % 60);
     return std::string(b);
   };
   auto e = v.elapsed(), st = v.stage_elapsed();
   if (e < 1s) return {};
   bool stale = st >= 8s && !v.stage.empty();
-  if (!long_form) {
-    if (is_zh()) return secs(e) + (stale ? "（此步驟：" + secs(st) + "）" : "");
-    return secs(e) + (stale ? " (this step: " + secs(st) + ")" : "");
-  }
-  if (is_zh()) {
-    std::string t = "已執行 " + secs(e);
-    if (stale)
-      t += "。此步驟已耗時 " + secs(st) + "：USB 與相機傳輸可能較慢。" +
-           (v.cancellable ? "此時取消是安全的。" : "請保持相機開機並維持連線。");
-    if (v.queued) t += "  另有 " + std::to_string(v.queued) + " 項工作等待中。";
-    return t;
-  }
+  if (!long_form) return secs(e) + (stale ? " (this step: " + secs(st) + ")" : "");
   std::string t = "Running for " + secs(e);
   if (stale)
     t += ". This step has taken " + secs(st) + ": USB transfers to the camera can be slow. " +
@@ -1046,7 +1401,12 @@ std::string tail(const std::string& s, size_t n) { return s.size() > n ? "..." +
 
 void App::scan_cards(bool quiet) {
   scanning_ = true;
+  if (!quiet) user_scan_ = true;
   last_scan_ = Clock::now();
+  if (!quiet) {
+    ejected_device_.clear();
+    ejected_label_.clear();
+  }
   std::vector<fs::path> manual;
   std::string demo_root = (platform::data_dir() / "demo").string();
   for (auto& m : settings_.manual_sd_paths) {
@@ -1056,10 +1416,26 @@ void App::scan_cards(bool quiet) {
   }
   fs::path bulb = bulb_path();
   bool demo = settings_.demo_mode;
+  std::string skip_dev = quiet ? ejected_device_ : std::string{};
   jobs_.submit(
       tr("Looking for SD cards", "正在搜尋 SD 記憶卡"),
-      [this, manual, bulb, demo, quiet](JobContext& ctx) -> Status {
+      [this, manual, bulb, demo, quiet, skip_dev](JobContext& ctx) -> Status {
+        // Whatever happens below, the UI must hear that this scan ended: a lost reply would
+        // leave scanning_ set and stop every later background scan (clips stuck until restart).
+        struct Done {
+          JobContext& c;
+          App* app;
+          bool q;
+          bool posted = false;
+          ~Done() {
+            if (!posted) c.post([a = app, qq = q] { a->scanning_ = false; if (!qq) a->user_scan_ = false; });
+          }
+        } done{ctx, this, quiet};
+        // On Linux, auto-mount any newly inserted unmounted FAT/exFAT SD card
+        // (skips the device just ejected by the user during background polls).
+        if (!demo) platform::try_mount_unmounted_cards(skip_dev, !quiet);
         // The Rescan button (not quiet) always reads the files again.
+        if (!quiet) forget_raw_clip_cache();
         auto cards = ::lb::scan_cards(manual, quiet);
         if (demo) {
           // In demo mode only the simulated card is offered, so real cards are never touched.
@@ -1067,25 +1443,64 @@ void App::scan_cards(bool quiet) {
         }
         auto build = inspect_local_build(bulb, quiet);
         std::map<std::string, BulbConfig> cfgs;
-        for (auto& c : cards)
-          if (auto r = read_bulbcfg(c.vol.mount)) cfgs[c.vol.mount.string()] = *r;
-        ctx.post([this, cards, build, cfgs] {
+        std::map<std::string, SdBenchReport> benches;
+        std::map<std::string, std::vector<RawClipInfo>> clips;
+        for (auto& c : cards) {
+          std::string key = c.vol.mount.string();
+          if (auto r = read_bulbcfg(c.vol.mount)) cfgs[key] = *r;
+          if (auto b = read_sd_bench(c.vol.mount)) benches[key] = *b;
+          auto rc = scan_sd_raw_clips(c.vol.mount);
+          if (!rc.empty()) clips[key] = std::move(rc);
+        }
+        done.posted = true;
+        ctx.post([this, cards, build, cfgs, benches, clips, quiet] {
+          std::set<std::string> prev_mounts;
+          for (const auto& oc : cards_) prev_mounts.insert(oc.vol.mount.string());
+
           bool changed = cards.size() != cards_.size();
           if (!changed) {
             for (size_t i = 0; i < cards.size(); ++i)
               if (cards[i].vol.mount != cards_[i].vol.mount) { changed = true; break; }
           }
+          std::string newly_inserted_cam;
+          for (const auto& nc : cards) {
+            std::string m = nc.vol.mount.string();
+            if (nc.looks_like_camera_card && !prev_mounts.count(m)) {
+              newly_inserted_cam = m;
+              break;
+            }
+          }
+          // The card Lightbulb was just installed on went away without Eject: the system may not
+          // have finished writing its folders (the cause of the damaged DATA folder on 2026-12-09).
+          if (last_deploy_ && ejected_label_.empty()) {
+            const fs::path m = last_deploy_->dst.parent_path();
+            bool still_here = false;
+            for (const auto& nc : cards) still_here |= nc.vol.mount == m;
+            if (!still_here) {
+              log_warn("The card was taken out without Eject after installing Lightbulb. If the camera or "
+                       "Studio shows missing or damaged files, put it back and check it before recording.");
+              last_deploy_.reset();
+            }
+          }
           if (changed && !cards.empty()) ejected_label_.clear();
           cards_ = cards;
           build_ = build;
           card_cfg_ = cfgs;
+          card_sdbench_ = benches;
+          card_raw_clips_ = clips;
           cards_scanned_ = true;
           scanning_ = false;
-          if (!selected_card()) {
+          if (!quiet) user_scan_ = false;
+          const SdCard* cur = selected_card();
+          if (!newly_inserted_cam.empty() && (!cur || !cur->looks_like_camera_card)) {
+            // Auto-select newly inserted camera SD card even if a non-camera OS drive was selected
+            sel_card_ = newly_inserted_cam;
+          } else if (!cur) {
             sel_card_.clear();
             for (auto& c : cards_)
               if (c.vol.mount.string() == settings_.last_sd) sel_card_ = settings_.last_sd;
-            if (sel_card_.empty() && !cards_.empty() && cards_[0].looks_like_camera_card)
+            if (sel_card_.empty() && !cards_.empty() &&
+                (cards_[0].looks_like_camera_card || cards_[0].manual || cards_.size() == 1))
               sel_card_ = cards_[0].vol.mount.string();
           }
         });
@@ -1094,18 +1509,119 @@ void App::scan_cards(bool quiet) {
       quiet);
 }
 
+void App::export_raw_clip(const RawClipInfo& clip, const RawExportOptions& opt, std::string to) {
+  auto run = [clip, opt](App& a, std::string out_dir) {
+    a.last_raw_export_.reset();
+    a.jobs_.submit(
+        "Exporting CinemaDNG (" + clip.name + ")",
+        [&a, clip, opt, dst = fs::path(out_dir)](JobContext& ctx) -> Status {
+          ctx.progress("Preparing export...", 0.0f);
+          auto r = export_s5rv_to_cinemadng(clip.path, dst, [&](const std::string& st, float f) {
+            ctx.progress(st, f);
+            return !ctx.cancelled();
+          }, opt);
+          if (!r) return err(r.error());
+          auto rep = *r;
+          ctx.post([&a, rep] { a.last_raw_export_ = rep; });
+          return {};
+        },
+        false, true);
+  };
+  if (!to.empty()) run(*this, to);
+  else folder_picked(std::move(run));
+}
+
+void App::export_raw_batch(std::vector<RawClipInfo> clips, const RawExportOptions& opt, std::string to) {
+  if (clips.empty()) return;
+  // Each clip needs its own folder: a name without {clip} gets the clip's name added. Running the
+  // batch again resumes into the same folders instead of making _2 copies.
+  RawExportOptions bo = opt;
+  bo.new_folder_if_exists = false;
+  if (!bo.folder_name.empty() && bo.folder_name.find("{clip}") == std::string::npos) bo.folder_name += "_{clip}";
+  auto run = [clips = std::move(clips), opt = bo](App& a, std::string out_dir) {
+    a.raw_batch_note_.clear();
+    a.last_raw_export_.reset();
+    a.jobs_.submit(
+        "Exporting CinemaDNG (" + std::to_string(clips.size()) + " clips)",
+        [&a, clips, opt, dst = fs::path(out_dir)](JobContext& ctx) -> Status {
+          const size_t n = clips.size();
+          size_t done = 0, skipped = 0;
+          uint64_t bytes = 0;
+          std::vector<std::string> failed;
+          for (size_t i = 0; i < n; ++i) {
+            const auto& clip = clips[i];
+            // A finished export ends with its manifest; card-backed folders (Android Downloads)
+            // cannot be looked into, so those are always exported.
+            fs::path seq = dst / cinemadng_folder_name(opt.folder_name, clip.stem);
+            std::error_code ec;
+            if (!card_backend(seq) && fs::exists(seq / "manifest.json", ec)) {
+              ++skipped;
+              continue;
+            }
+            const std::string head = "Clip " + std::to_string(i + 1) + " of " + std::to_string(n) + " (" + clip.name + ")";
+            auto r = export_s5rv_to_cinemadng(clip.path, dst, [&](const std::string& st, float f) {
+              ctx.progress(head + ": " + st, (static_cast<float>(i) + std::clamp(f, 0.0f, 1.0f)) / static_cast<float>(n));
+              return !ctx.cancelled();
+            }, opt);
+            if (ctx.cancelled()) return err("Export cancelled after " + std::to_string(done) + " clips");
+            if (!r) {
+              log_warn(clip.name + ": " + r.error());
+              failed.push_back(clip.name);
+              continue;
+            }
+            ++done;
+            bytes += r->bytes_written;
+          }
+          std::string note = "Exported " + std::to_string(done) + " clip" + (done == 1 ? "" : "s") + " (" +
+                             human_bytes(bytes) + ")";
+          if (skipped) note += ", " + std::to_string(skipped) + " already there";
+          if (!failed.empty()) {
+            note += ", " + std::to_string(failed.size()) + " failed:";
+            for (const auto& f : failed) note += " " + f;
+          }
+          log_ok(note + " -> " + dst.generic_string());
+          ctx.post([&a, note] { a.raw_batch_note_ = note; });
+          return {};
+        },
+        false, true);
+  };
+  if (!to.empty()) run(*this, to);
+  else folder_picked(std::move(run));
+}
+
+void App::save_bulb_to_downloads() {
+#ifdef __ANDROID__
+  fs::path src = build_.path;
+  bulb_download_note_.clear();
+  jobs_.submit("Saving BULB.TXT to Downloads", [this, src](JobContext& ctx) -> Status {
+    std::ifstream f(src, std::ios::binary);
+    std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(f)), {});
+    if (bytes.empty()) return err("No BULB.TXT to save yet.");
+    auto* b = card_backend("/downloads/Lightbulb/BULB.TXT");
+    if (!b) return err("Not available on this system.");
+    if (auto s = b->write("/downloads/Lightbulb/BULB.TXT", bytes); !s) return s;
+    std::string where = platform::android_last_download();
+    log_ok("BULB.TXT saved to " + where);
+    ctx.post([this, where] {
+      bulb_download_note_ = "Saved to " + where + ". Copy it to the top folder of the camera's card with "
+                            "a file manager (Files, or your phone's own), named exactly BULB.TXT.";
+    });
+    return {};
+  });
+#endif
+}
+
 void App::deploy() {
   const SdCard* c = selected_card();
-  if (!c) return;
+  if (!c || c->vol.folder_only) return;  // BULB.TXT only works in the card's top folder
   fs::path src = build_.path, dst = c->vol.mount;
   std::string label = c->vol.label;
   ejected_label_.clear();
   last_deploy_.reset();
   settings_.last_sd = dst.string();
   save_settings();
-  std::string job_title = is_zh() ? ("正在安裝 Lightbulb 至 " + label) : ("Installing Lightbulb on " + label);
   jobs_.submit(
-      job_title,
+      "Installing Lightbulb on " + label,
       [this, src, dst](JobContext& ctx) -> Status {
         log_info("Copying " + src.string() + " to " + dst.string());
         auto r = deploy_bulb(src, dst, [&](const std::string& stage, float f) { return ctx.progress(stage, f); });
@@ -1126,12 +1642,19 @@ void App::eject() {
   if (!c) return;
   auto vol = c->vol;
   bool demo = settings_.demo_mode;
-  std::string job_title = is_zh() ? ("正在退出 " + vol.label) : ("Ejecting " + vol.label);
-  jobs_.submit(job_title, [this, vol, demo](JobContext& ctx) -> Status {
+  // A clip from this card that is still open would make the system refuse ("device busy").
+  if (raw_clip_ && raw_clip_->info.path.string().rfind(vol.mount.string(), 0) == 0) {
+    raw_set_playing(false);
+    raw_prefetch_->close_files();
+    raw_clip_.reset();
+    raw_audio_.reset();
+  }
+  jobs_.submit("Ejecting " + vol.label, [this, vol, demo](JobContext& ctx) -> Status {
     if (!demo) LB_TRY(platform::eject_volume(vol));
     forget_hashes();
-    ctx.post([this, label = vol.label] {
+    ctx.post([this, label = vol.label, dev = vol.device] {
       ejected_label_ = label;
+      ejected_device_ = dev;
       last_deploy_.reset();
       scan_cards(true);
     });
@@ -1153,7 +1676,7 @@ void App::rebuild() {
       scan_cards(true);
     });
     if (r->timed_out) return err(tr("make timed out after 180 s", "make 執行逾時（超過 180 秒）"));
-    if (!ok) return err((is_zh() ? "make 結束代碼：" : "make exited with code ") + std::to_string(r->exit_code));
+    if (!ok) return err("make exited with code " + std::to_string(r->exit_code));
     return {};
   });
 }
@@ -1167,15 +1690,11 @@ void App::poll_camera() {
   jobs_.submit(
       tr("Checking camera", "正在偵測相機"),
       [this, w, was_connected, streak, env = CAM_ENV](JobContext& ctx) -> Status {
-        if (!w->cam)
-          ctx.progress(env.settings.demo_mode ? tr("Opening the demo camera", "正在開啟模擬相機")
-                                              : tr("Opening the USB connection", "正在開啟 USB 連線"),
-                       -1.f);
+        if (!w->cam) ctx.progress(env.settings.demo_mode ? tr("Opening the demo camera", "正在開啟模擬相機") : tr("Opening the USB connection", "正在開啟 USB 連線"), -1.f);
         Status s = ensure_camera(w->cam, env);
         bool hard_gone = false;
         if (s) {
-          if (!was_connected)
-            ctx.progress(tr("Reading model, firmware and Lightbulb status", "正在讀取機型、韌體與 Lightbulb 狀態"), -1.f);
+          if (!was_connected) ctx.progress(tr("Reading model, firmware and Lightbulb status", "正在讀取機型、韌體與 Lightbulb 狀態"), -1.f);
           auto st = w->cam->status();
           if (st) {
             ctx.post([this, st = *st] {
@@ -1238,8 +1757,7 @@ void App::reset_camera() {
 void App::boot(bool dry) {
   auto w = worker_;
   bool warm = settings_.warm_boot;
-  jobs_.submit(dry ? tr("Checking boot", "正在檢查啟動條件") : tr("Starting Lightbulb", "正在啟動 Lightbulb"),
-               [this, w, dry, warm, env = CAM_ENV](JobContext& ctx) -> Status {
+  jobs_.submit(dry ? tr("Checking boot", "正在檢查啟動條件") : tr("Starting Lightbulb", "正在啟動 Lightbulb"), [this, w, dry, warm, env = CAM_ENV](JobContext& ctx) -> Status {
     ctx.progress(tr("Connecting to camera", "正在連接相機"), 0.02f);
     LB_TRY(ensure_camera(w->cam, env));
     ctx.progress(tr("Checking camera identity", "正在驗證相機機型與韌體"), 0.05f);
@@ -1249,14 +1767,11 @@ void App::boot(bool dry) {
     auto st = w->cam->status();
     if (!st) return err(st.error());
     if (st->modes_active)
-      return err(tr("Recording modes are on. Switch them off first (Patches, Restore camera to stock). "
-                    "Lightbulb can switch them on itself: on the camera in Camera Patches, or save them to the SD card here.",
-                    "目前已有錄影模式啟用中。請先關閉它們（「修補項目」→「將相機還原為原廠值」）。"
-                    "Lightbulb 啟動後可自行開啟錄影模式，或先將設定儲存至 SD 卡。"));
+      return err("Recording modes are on. Switch them off first (Patches, Restore camera to stock). "
+                 "Lightbulb can switch them on itself: on the camera in Camera Patches, or save them to the SD card here.");
     if (!st->op66_stock)
-      return err(tr("USB patches are armed on this session. Switch the camera off and on (or pull battery for 5 s), "
-                    "then start Lightbulb first.",
-                    "本次開機已套用 USB 修補。請將相機重新開關機（或拔出電池 5 秒），再優先啟動 Lightbulb。"));
+      return err("USB patches are armed on this session. Switch the camera off and on (or pull battery for 5 s), "
+                 "then start Lightbulb first.");
     ctx.progress(dry ? tr("Checking boot plan", "正在檢查啟動計畫") : tr("Starting BULB.TXT", "正在啟動 BULB.TXT"), 0.10f);
     auto r = w->cam->link().boot(dry, warm, [&](const std::string& stage, float frac) {
       ctx.progress(stage, frac < 0.f ? -1.f : 0.10f + 0.88f * std::clamp(frac, 0.f, 1.f));
@@ -1264,15 +1779,10 @@ void App::boot(bool dry) {
     if (!r) { w->cam.reset(); return err(r.error()); }
     std::string text = tail(r->out, 6000) + (r->err.empty() ? "" : "\n" + tail(r->err, 3000));
     ctx.post([this, ok = r->ok, text, dry] {
-      tool_out_ = ToolView{dry ? tr("Boot check", "啟動檢查")
-                               : (ok ? tr("Lightbulb started", "Lightbulb 已啟動") : tr("Start failed", "啟動失敗")),
-                           text, ok};
+      tool_out_ = ToolView{dry ? tr("Boot check", "啟動檢查") : (ok ? tr("Lightbulb started", "Lightbulb 已啟動") : tr("Start failed", "啟動失敗")), text, ok};
       last_poll_ = {};
     });
-    if (!r->ok)
-      return err(r->err.empty() || r->exit_code > 1
-                     ? (is_zh() ? "啟動失敗，錯誤代碼：" : "Start failed with code ") + std::to_string(r->exit_code)
-                     : r->err.substr(0, r->err.find('\n')));
+    if (!r->ok) return err(r->err.empty() || r->exit_code > 1 ? "Start failed with code " + std::to_string(r->exit_code) : r->err.substr(0, r->err.find('\n')));
     return {};
   });
 }
@@ -1284,10 +1794,8 @@ void App::unload_rec() {
     auto r = w->cam->unload_to_rec();
     if (!r) return err(r.error());
     ctx.post([this, seq = *r] {
-      std::string msg = is_zh()
-                            ? ("已保留修補設定。按 AF-ON + DISP 可從 SD 卡重新啟動 Lightbulb。（seq " + std::to_string(seq) + "）")
-                            : ("Patches kept. AF-ON + DISP reboots Lightbulb from the SD card. (seq " + std::to_string(seq) + ")");
-      tool_out_ = ToolView{tr("Back to REC", "已返回錄影模式"), msg, true};
+      tool_out_ = ToolView{tr("Back to REC", "已返回錄影模式"), "Patches kept. AF-ON + DISP reboots Lightbulb from the SD card. (seq " +
+                                              std::to_string(seq) + ")", true};
       last_poll_ = {};
     });
     return {};
@@ -1351,8 +1859,7 @@ void App::apply_patches(bool dry) {
   }
   auto w = worker_;
   save_settings();
-  jobs_.submit(dry ? tr("Previewing patches", "正在預覽修補變更") : tr("Applying patches", "正在套用修補項目"),
-               [this, w, changes, dry, with_modes, modes = sel_modes_, all = Selections(sel_.begin(), sel_.end()), env = CAM_ENV](JobContext& ctx) -> Status {
+  jobs_.submit(dry ? tr("Previewing patches", "正在預覽修補變更") : tr("Applying patches", "正在套用修補項目"), [this, w, changes, dry, with_modes, modes = sel_modes_, all = Selections(sel_.begin(), sel_.end()), env = CAM_ENV](JobContext& ctx) -> Status {
     ctx.progress(tr("Connecting to camera", "正在連接相機"), 0.01f);
     LB_TRY(ensure_camera(w->cam, env));
     if (with_modes && !dry) {
@@ -1366,9 +1873,7 @@ void App::apply_patches(bool dry) {
     const float mode_hi = 0.98f;
     Result<ApplyReport> r = ApplyReport{};
     if (has_changes) {
-      ctx.progress(is_zh() ? ("正在準備 " + std::to_string(changes.size()) + " 項修補變更")
-                           : ("Preparing " + std::to_string(changes.size()) + " patch changes"),
-                   patch_lo);
+      ctx.progress("Preparing " + std::to_string(changes.size()) + " patch changes", patch_lo);
       r = w->cam->apply(changes, dry, [&](const std::string& stage, float frac) {
         ctx.progress(stage, patch_lo + (patch_hi - patch_lo) * std::clamp(frac, 0.f, 1.f));
       });
@@ -1394,41 +1899,24 @@ void App::apply_patches(bool dry) {
         preview_modes_ = mode_writes;
         open_preview_ = true;
       } else {
-        std::string t;
-        if (is_zh()) {
-          t = "已完成 " + std::to_string(rep.ops.size()) + " 筆寫入，全部驗證無誤。";
-          if (with_modes) {
-            t = "已完成 " + std::to_string(rep.ops.size() + size_t(mode_writes)) + " 筆寫入。";
-            t += any ? "\n新模式已加入 MOV 或 ProRes 清單。請在相機切換一次「錄製檔案格式」（MOV → MP4 → MOV）讓清單重新整理。"
-                     : "\n已關閉所有自訂錄影模式。";
-          }
-          if (!rep.skipped.empty()) t += "\n略過 " + std::to_string(rep.skipped.size()) + " 筆（詳見「預覽變更」）。";
-          if (rep.has_code_writes && rep.caches_flushed)
-            t += "\n請切換一次錄影模式或相片風格，讓相機套用新的影像處理設定。";
-          else if (rep.has_code_writes)
-            t += "\n程式碼修補需待 Lightbulb OS 清除 CPU 快取（或切換模式）後才會生效；建議儲存至 SD 卡以確保穩定套用。";
-        } else {
-          t = std::to_string(rep.ops.size()) + " writes, all verified.";
-          if (with_modes) {
-            t = std::to_string(rep.ops.size() + size_t(mode_writes)) + " writes done.";
-            t += any ? "\nThe new entries are in the MOV or ProRes list. Switch Rec File Format (MOV, MP4, MOV) once so they appear."
-                     : "\nAll recording modes are off.";
-          }
-          if (!rep.skipped.empty()) t += "\n" + std::to_string(rep.skipped.size()) + " skipped (see Preview for details).";
-          if (rep.has_code_writes && rep.caches_flushed)
-            t += "\nSwitch the recording mode or Photo Style once, so the camera takes over the new processing settings.";
-          else if (rep.has_code_writes)
-            t += "\nCode patches take effect once Lightbulb OS flushes the CPU caches (or a mode change). "
-                 "For those, saving to the SD card is the most reliable.";
+        std::string t = std::to_string(rep.ops.size()) + " writes, all verified.";
+        if (with_modes) {
+          t = std::to_string(rep.ops.size() + size_t(mode_writes)) + " writes done.";
+          t += any ? "\nThe new entries are in the MOV or ProRes list. Switch Rec File Format (MOV, MP4, MOV) once so they appear."
+                   : "\nAll recording modes are off.";
         }
+        if (!rep.skipped.empty()) t += "\n" + std::to_string(rep.skipped.size()) + " skipped (see Preview for details).";
+        if (rep.has_code_writes && rep.caches_flushed)
+          t += "\nSwitch the recording mode or Photo Style once, so the camera takes over the new processing settings.";
+        else if (rep.has_code_writes)
+          t += "\nCode patches take effect once Lightbulb OS flushes the CPU caches (or a mode change). "
+               "For those, saving to the SD card is the most reliable.";
         tool_out_ = ToolView{tr("Patches applied", "修補已套用"), t, rep.verify_failed.empty(), TabPatches};
       }
       last_poll_ = {};
     });
-    if (!dry && !r->verify_failed.empty()) {
-      return err(is_zh() ? (std::to_string(r->verify_failed.size()) + " 筆寫入回讀驗證失敗：" + r->verify_failed[0])
-                         : (std::to_string(r->verify_failed.size()) + " writes did not read back correctly: " + r->verify_failed[0]));
-    }
+    if (!dry && !r->verify_failed.empty())
+      return err(std::to_string(r->verify_failed.size()) + " writes did not read back correctly: " + r->verify_failed[0]);
     return {};
   });
 }
@@ -1453,9 +1941,7 @@ void App::restore_stock() {
     if (!r) return err(r.error());
     ctx.progress(tr("Restored", "已還原"), 1.0f);
     ctx.post([this, n = *r + *m] {
-      std::string msg = is_zh() ? ("已還原 " + std::to_string(n) + " 個記憶體位址。")
-                                : (std::to_string(n) + " memory cells restored.");
-      tool_out_ = ToolView{tr("Camera back to stock", "相機已還原為原廠值"), msg, true, TabPatches};
+      tool_out_ = ToolView{tr("Camera back to stock", "相機已還原為原廠值"), std::to_string(n) + " memory cells restored.", true, TabPatches};
       for (auto& [k, v] : sel_) v = 0;
       sel_modes_.clear();
       save_settings();
@@ -1478,14 +1964,10 @@ void App::save_patches_to_sd() {
   fs::path root = c->vol.mount;
   std::string label = c->vol.label;
   save_settings();
-  std::string job_title = is_zh() ? ("正在儲存修補設定至 " + label) : ("Saving patches to " + label);
-  jobs_.submit(job_title, [this, root, vals](JobContext& ctx) -> Status {
+  jobs_.submit("Saving patches to " + label, [this, root, vals](JobContext& ctx) -> Status {
     LB_TRY(write_bulbcfg(root, vals));
     ctx.post([this] {
-      tool_out_ = ToolView{tr("Saved to SD card", "已儲存至 SD 記憶卡"),
-                           tr("BULBCFG.TXT updated and verified. Lightbulb applies it on the next boot.",
-                              "已更新並驗證 BULBCFG.TXT。Lightbulb 下次啟動時將會自動套用。"),
-                           true, TabPatches};
+      tool_out_ = ToolView{tr("Saved to SD card", "已儲存至 SD 記憶卡"), tr("BULBCFG.TXT updated and verified. Lightbulb applies it on the next boot.", "已更新並驗證 BULBCFG.TXT。Lightbulb 下次啟動時將會自動套用。"), true, TabPatches};
       scan_cards(true);
     });
     return {};
@@ -1537,8 +2019,7 @@ void App::load_sd_logs() {
 }
 
 void App::open_sd_log(const LogFile& f) {
-  std::string job_title = is_zh() ? ("正在開啟 " + f.name) : ("Opening " + f.name);
-  jobs_.submit(job_title, [this, f](JobContext& ctx) -> Status {
+  jobs_.submit("Opening " + f.name, [this, f](JobContext& ctx) -> Status {
     auto t = read_text_file(f.path, 256 * 1024);
     if (!t) return err(t.error());
     ctx.post([this, name = f.name, text = *t] { sd_log_name_ = name; sd_log_text_ = text; });
@@ -1585,9 +2066,7 @@ void App::save_bundle_copy() {
           app->jobs_.submit(tr("Saving support bundle", "正在儲存支援封包"), [src = ud->src, to = std::string(list[0])](JobContext&) -> Status {
             auto t = read_text_file(src, 64u * 1024 * 1024);
             if (!t) return err(t.error());
-            return SDL_SaveFile(to.c_str(), t->data(), t->size())
-                       ? Status{}
-                       : Status(err(std::string(tr("Could not save: ", "無法儲存：")) + SDL_GetError()));
+            return SDL_SaveFile(to.c_str(), t->data(), t->size()) ? Status{} : Status(err(std::string(tr("Could not save: ", "無法儲存：")) + SDL_GetError()));
           });
       },
       new Ud{dialog_link_, *last_bundle_}, window_, nullptr, 0, name.c_str());

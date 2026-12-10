@@ -54,6 +54,11 @@ Result<BulbConfig> read_bulbcfg(const fs::path& sd_root) {
   if (auto* b = card_backend(p)) {
     BulbConfig c;
     auto e = b->stat(p.generic_string());
+    if (!e.exists) {
+      fs::path alt = sd_root / "BULBCFG.TXT";
+      auto e2 = b->stat(alt.generic_string());
+      if (e2.exists) { p = alt; e = e2; }
+    }
     if (e.exists) {
       auto r = b->read(p.generic_string(), 1024 * 1024);
       if (!r) return err(r.error());

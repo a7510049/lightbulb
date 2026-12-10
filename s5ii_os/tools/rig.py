@@ -170,7 +170,7 @@ def cmd_boot(args: argparse.Namespace) -> int:
         if use_bg else
         "BLOCKING-OSAL (holds op 0x66 open; exit Lightbulb OS before Power Switch)"
     )
-    print("Lumix Lightbulb OS v1.6.2 boot plan:")
+    print("Lumix Lightbulb OS v1.8 boot plan:")
     print(f"  SD binary: \\BULB.TXT")
     print(f"  Loader:    {LOADER_BIN} ({LOADER_BIN.stat().st_size if LOADER_BIN.exists() else 'MISSING'} B)")
     print(f"  Mode:      {mode}{' [WARM]' if args.warm else ''}")

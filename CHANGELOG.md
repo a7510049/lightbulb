@@ -1,5 +1,49 @@
 # Changelog
 
+## Studio 2.5.0, OS 1.8
+
+**RAW video recorded in the camera**
+- *RAW VIDEO* on the camera records the sensor's Bayer data to the SD card in S5RAW 2: 12-bit lossless or noise-matched compression, with sound in the clip, timecode, histogram and frame lines. 3K 2.39:1 holds 24p; full 3:2 Open Gate reaches 15 to 22 fps.
+- AUTO codecs fall back to compressed frames when the card can't keep up; a card speed test shows which codecs a card holds.
+- The report (`RAWnnn.TXT`) counts dropped frames from the frame times, so frames skipped while the recorder was busy show up too. The HUD marks a take that lost frames.
+- The red REC button starts and stops RAW recording (*Settings → REC Button* learns it if needed).
+- Studio's RAW tab plays clips with sound, grades them and exports CinemaDNG (lossless LJ92 or uncompressed) that keeps real time; the virtual CinemaDNG drive serves clips to DaVinci Resolve without exporting.
+
+**Recording modes**
+- 3K CinemaScope 100/120p records at about 150 Mbps instead of about 100: the encoder's bit budget now gets the real picture size per pipe. The same fix applies to 3K UltraScope, 2K Open Gate 120p and the 2400×1600 mode.
+- New: 3K CinemaScope 100/120p over 3 encoder pipes, like stock 4K 60p. Tested at 119.88p.
+- Picking the 4:2:2 entry while a size-changing mode is on no longer records a broken green file.
+- Playing 3K at 120p on a computer needs hardware decoding; VLC smears without it.
+
+**Studio and the camera menu**
+- Monochrome is the default look on the camera and in Studio.
+- Windows setup program, besides the single-file exe.
+- Android: SD cards, phone layout, sound.
+
+## OS 1.7.2
+
+**Safe clean-unload by default (boot hook disabled)**
+- Disabled the exit `AF-ON + DISP` boot hook in Lightbulb OS so exiting (including *Exit to Record* and `RIG_CMD_QUIT`) never leaves a hook armed in `TSK4302` or code cave `0x1_1FCF_0000`.
+- Hardened shutdown to unconditionally restore `TSK4302` Site A (`0x97FFFCAC`) and Site B (`0x97F09EBC`), restore `op 0x66` (`0xAA0003E4`), zero trampoline `0x1_1FCF_0270`, scrub stale boot-hook magic, and flush SMP I-cache.
+- Legacy `keep_boot_hook=1` entries in saved `\DATA\BULBCFG.TXT` files are safely ignored.
+
+## Studio 2.4.1, OS 1.7.1
+
+**True Live View aspect ratio for non-16:9 recording modes** ([B25](research/RESEARCH_LOG_B25.md))
+- Fixed stretched live view across all custom off-aspect modes (Open Gate 3:2, Full Height 4:3, 6K XPan 2.40:1 & 8:3, CinemaScope 2.37:1, UltraScope 2.67:1) in both Lightbulb Studio and Lightbulb OS.
+- Bundled two live-view display-aspect hooks directly with each non-16:9 mode (`0x1_1D36_3B20` aspect-entry override and in-place `0x1_1D32_5444..5474` `disp_letterbox_wrapper` remap), verified on camera in nightly `2.4.0.5` alongside unstretched off-aspect recordings.
+
+## Studio 2.4.0, OS 1.7
+
+**True-proportion 6K XPan 48p modes promoted to Tested** ([B25](research/RESEARCH_LOG_B25.md))
+- **6K XPan 2.40:1 crop, 48p** (`3840×1600` & `4096×1728`, cropping `5536×2304` / `5456×2304`, ~93% sensor width) and **6K XPan full width 8:3, 48p** (`3840×1440` & `4096×1536`, full `5952×2232` sensor width) are verified on camera within `< 1%` of 6K Open Gate proportions and move from Experimental to Tested in Studio and Lightbulb OS.
+- Fixed C4K (`4096`, `0x0094`) XPan 48p zoom/stretch: firmware `0x1_1D2A_C3C0` bypassed `ISP_CROP[grp=5][4]` with hardcoded `4128×2176` (`0x1_1D2A_C41C`/`C424`). Patching those two instructions fixed C4K `W/H` from `1.270`/`1.340` to `0.994`/`0.998`.
+- Retired the old 12%-stretched `6k_xpan_48p` and `6k_xpan_60p` modes from Studio and Lightbulb OS (now 30 extra recording modes). **6K XPan 2.40:1 crop, 50/60p** and **6K XPan full width 8:3, 50/60p** replace `6k_xpan_60p` in Experimental (same verified crop math; 59.94p pixel-rate caveat still applies, 50p untested).
+- Saved configs referencing removed mode IDs are safely ignored on load.
+
+**Nightly prereleases**
+- Added a `nightly` branch release workflow publishing prerelease builds (`BULB.TXT` + Linux/Windows/Android Studio) for testing fixes before `main` releases.
+
 ## Studio 2.3.4, OS 1.6.2
 
 **Sharpening (R2Y edge) no longer fails its read-back** ([B25](research/RESEARCH_LOG_B25.md))

@@ -38,7 +38,7 @@ class TestLightbulbBridge(unittest.TestCase):
         self.assertEqual(st["btn_boot_diag"]["magic"], "0x424f4f54")
         logs = lb.cmd_logs_read(Namespace(mock=True))
         self.assertTrue(logs["ok"])
-        self.assertIn("Lightbulb OS v1.6.2", logs["ram_log"])
+        self.assertIn("Lightbulb OS v1.8", logs["ram_log"])
 
     def test_mock_patch_apply_dry_and_live(self):
         sel = json.dumps({"r2y_ynr": 1, "tdnr_alpha": 1, "rec_cs6k": 2, "rec_extra_menu": 1})

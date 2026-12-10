@@ -107,15 +107,15 @@ static void insp_render(void)
     g_svc->disp_fill_rect(0, 46, 720, 2, th->accent);
     g_svc->disp_draw_text_ex(16, 8, "TIMING & CAPTURE INSPECTOR", th->fg, LCOL_TRANSP, 2, 2);
 
-    /* Tabs */
-    const char *tabs[3] = { "1:24MHz TIMING", "2:CAPTURES A/B", "3:JOBS/HEALTH" };
+    /* Tabs (bold 16x16) */
+    const char *tabs[3] = { "1:TIMING", "2:CAPTURES", "3:HEALTH" };
     for (int i = 0; i < 3; i++) {
         bool act = ((int)g_tab == i);
         int tx = 16 + i * 232;
-        g_svc->disp_fill_rect(tx, 54, 220, 30, act ? th->sel_bg : th->card_bg);
-        g_svc->disp_draw_rect(tx, 54, 220, 30, act ? th->sel_border : th->border);
-        g_svc->disp_draw_text_ex(tx + 14, 61, tabs[i],
-                                 act ? th->sel_fg : th->fg, LCOL_TRANSP, 1, 2);
+        g_svc->disp_fill_rect(tx, 54, 220, 36, act ? th->sel_bg : th->card_bg);
+        g_svc->disp_draw_rect(tx, 54, 220, 36, act ? th->sel_border : th->border);
+        g_svc->disp_draw_text_ex(tx + 18, 64, tabs[i],
+                                 act ? th->sel_fg : th->fg, LCOL_TRANSP, 2, 2);
     }
 
     if (g_tab == INSP_TAB_TIMING) {
@@ -246,9 +246,9 @@ static void insp_render(void)
     /* Footer */
     g_svc->disp_fill_rect(0, 434, 720, 46, th->header_bg);
     g_svc->disp_fill_rect(0, 434, 720, 2, th->border);
-    g_svc->disp_draw_text_ex(16, 449,
-        "L/R: Switch Tab   U/D: Select   SET: Probe/Pick   DISP+Q: Home",
-        th->fg, LCOL_TRANSP, 1, 2);
+    g_svc->disp_draw_text_ex(18, 449,
+        "L/R:Tab U/D:Sel SET:Go Q:Home",
+        th->fg_dim, LCOL_TRANSP, 2, 2);
 
     g_svc->disp_commit();
 }
@@ -318,6 +318,9 @@ static bool insp_tick(void)
                     }
                 }
                 break;
+            case LBTN_Q:
+                g_status = g_have_ab_diff ? MOD_RESULT_READY : MOD_IDLE;
+                return false;
             default:
                 break;
         }

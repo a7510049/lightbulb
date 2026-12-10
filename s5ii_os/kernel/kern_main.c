@@ -9,6 +9,8 @@
 #include <string.h>
 #include <stdio.h>
 #include "lantern_internal.h"
+#include "lantern_raw.h"
+#include "s5raw2_codec.h"
 
 #ifndef LANTERN_HOST_TEST
 extern void kern_broker_set_osal_loop_active(bool active);
@@ -47,6 +49,8 @@ static const lantern_module_t *const g_modules[] = {
     &g_mod_doom,
     &g_mod_settings,
     &g_mod_patches,
+    &g_mod_raw,
+    &g_mod_dprobe,
 };
 
 #define LANTERN_MOD_COUNT ((uint32_t)(sizeof(g_modules) / sizeof(g_modules[0])))
@@ -165,6 +169,8 @@ static bool     g_bg_mode        = false;
 static bool     g_anchor_ok      = true;
 static bool     g_os_visible     = true;
 static uint32_t g_active_mod_idx = 0xFFFFFFFFU;
+static uint32_t g_resume_mod_idx = 0xFFFFFFFFU; /* tool to reopen when the OS is shown again */
+static bool     g_own_resume     = false;        /* own-GR0 experiment was on when hidden */
 static volatile bool g_shutdown_req = false;
 static volatile bool g_shell_done   = false;
 static uint32_t g_heartbeat      = 0;
@@ -226,6 +232,20 @@ const char *kern_toggle_hotkey_label(uint8_t mode)
         "SET HOLD (0.6s)",
     };
     return k_names[mode < LTOGGLE_COUNT ? mode : 0U];
+}
+
+const char *kern_toggle_hotkey_short_label(uint8_t mode)
+{
+    static const char *const k_short[LTOGGLE_COUNT] = {
+        "AF-ON",
+        "DISP+Q",
+        "Q-HOLD",
+        "DISP",
+        "AF+DSP",
+        "PLAY",
+        "SET",
+    };
+    return k_short[mode < LTOGGLE_COUNT ? mode : 0U];
 }
 
 const char *kern_tdnr_preset_label(uint8_t preset)
@@ -393,9 +413,17 @@ void kern_os_set_visible(bool visible)
     g_os_visible = visible;
     kern_input_flush();
     if (!visible) {
-        /* Switch cleanly into Camera Passthrough Mode */
-        if (g_active_mod_idx < LANTERN_MOD_COUNT)
+        /* Switch cleanly into Camera Passthrough Mode. A tool (not a game) opens again when
+         * the OS comes back, so RAW returns straight to its live view after a camera-menu trip. */
+        g_resume_mod_idx = 0xFFFFFFFFU;
+        if (g_active_mod_idx < LANTERN_MOD_COUNT) {
+            if (g_modules[g_active_mod_idx]->category != LANTERN_MOD_CAT_GAME)
+                g_resume_mod_idx = g_active_mod_idx;
             kern_stop_active_module();
+        }
+        /* The camera's own GR0 drawing must be visible again while hidden. */
+        g_own_resume = kern_disp_own_requested();
+        if (g_own_resume) (void)kern_disp_own_set(false);
         kern_input_set_suppress(false);
         (void)kern_broker_disp_restore_gr1();
         kern_disp_clear_port2_transparent();
@@ -406,8 +434,14 @@ void kern_os_set_visible(bool visible)
         kern_input_set_suppress((g_param0 & LANTERN_PARAM_NO_SUPPRESS) == 0UL);
         if (g_settings.hide_gr1)
             (void)kern_broker_disp_hide_gr1();
-        home_ui_render();
-        lantern_log_printf("OS: VISIBLE -> Lightbulb OS UI restored\n");
+        if (g_own_resume) (void)kern_disp_own_set(true);
+        g_own_resume = false;
+        uint32_t resume = g_resume_mod_idx;
+        g_resume_mod_idx = 0xFFFFFFFFU;
+        if (resume >= LANTERN_MOD_COUNT || kern_launch_module(resume) != 0)
+            home_ui_render();
+        lantern_log_printf("OS: VISIBLE -> Lightbulb OS UI restored (resume=%d)\n",
+                           resume < LANTERN_MOD_COUNT ? (int)resume : -1);
     }
 }
 
@@ -436,6 +470,17 @@ int kern_settings_save_sd(void)
         "doom_keymap=%u\n"
         "wad_keep_cached=%u\n"
         "auto_shutdown_min=%u\n"
+        "show_experimental=%u\n"
+        "raw_codec=%u\n"
+        "raw_crop=%u\n"
+        "raw_mode=%u\n"
+        "raw_audio=%u\n"
+        "raw_split=%u\n"
+        "raw_hud=%u\n"
+        "raw_iso=%u\n"
+        "raw_iso_camera=%u\n"
+        "rec_bank=%u\n"
+        "rec_mask=%u\n"
         "ui_lang=%u\n",
         (unsigned)g_settings.audio_enabled,
         (unsigned)g_settings.speaker_vol,
@@ -454,6 +499,17 @@ int kern_settings_save_sd(void)
         (unsigned)g_settings.doom_keymap,
         (unsigned)g_settings.wad_keep_cached,
         (unsigned)g_settings.auto_shutdown_min,
+        (unsigned)g_settings.show_experimental,
+        (unsigned)g_settings.raw_codec,
+        (unsigned)g_settings.raw_crop,
+        (unsigned)g_settings.raw_mode,
+        (unsigned)g_settings.raw_audio,
+        (unsigned)g_settings.raw_split,
+        (unsigned)g_settings.raw_hud,
+        (unsigned)s5r2_iso_of_model(g_settings.raw_iso_model),
+        (unsigned)g_settings.raw_iso_camera,
+        (unsigned)g_settings.rec_bank,
+        (unsigned)g_settings.rec_mask,
         (unsigned)g_settings.ui_lang);
     if (n <= 0 || (size_t)n >= CFG_BUF_BYTES) return -1;
 
@@ -535,8 +591,19 @@ int kern_settings_load_sd(void)
         else if (strcmp(k, "tdnr_preset") == 0)              s.tdnr_preset              = (uint8_t)v;
         else if (strcmp(k, "tdnr_all_floor") == 0)           s.tdnr_all_floor           = v ? 1U : 0U;
         else if (strcmp(k, "tdnr_keep_on_exit") == 0)        s.tdnr_keep_on_exit        = v ? 1U : 0U;
-        else if (strcmp(k, "keep_boot_hook") == 0)           s.keep_boot_hook           = v ? 1U : 0U;
+        else if (strcmp(k, "keep_boot_hook") == 0)           s.keep_boot_hook           = 0U; /* disabled for safe clean unload */
         else if (strcmp(k, "show_isp_bar") == 0)             s.show_isp_bar             = v ? 1U : 0U;
+        else if (strcmp(k, "raw_codec") == 0)                s.raw_codec                = (uint8_t)v;
+        else if (strcmp(k, "raw_crop") == 0)                 s.raw_crop                 = (uint8_t)v;
+        else if (strcmp(k, "raw_mode") == 0)                 s.raw_mode                 = (uint8_t)v;
+        else if (strcmp(k, "raw_audio") == 0)                s.raw_audio                = v ? 1U : 0U;
+        else if (strcmp(k, "raw_split") == 0)                s.raw_split                = v ? 1U : 0U;
+        else if (strcmp(k, "raw_hud") == 0)                  s.raw_hud                  = (uint8_t)(v & LRAW_HUD_DEFAULT);
+        else if (strcmp(k, "raw_iso") == 0)                  s.raw_iso_model            = s5r2_iso_model_of(v);
+        else if (strcmp(k, "raw_iso_camera") == 0)           s.raw_iso_camera           = v ? 1U : 0U;
+        else if (strcmp(k, "rec_bank") == 0)                 s.rec_bank                 = (uint8_t)v;
+        else if (strcmp(k, "ui_lang") == 0)                  s.ui_lang                  = v ? 1U : 0U;
+        else if (strcmp(k, "rec_mask") == 0)                 s.rec_mask                 = v;
         else if (strcmp(k, "patch_tdnr_alpha_bypass") == 0)  s.patch_tdnr_alpha_bypass  = v ? 1U : 0U;
         else if (strcmp(k, "patch_r2y_ynr_off") == 0)        s.patch_r2y_ynr_off        = v ? 1U : 0U;
         else if (strcmp(k, "patch_r2y_edge_off") == 0)       s.patch_r2y_edge_off       = v ? 1U : 0U;
@@ -548,7 +615,7 @@ int kern_settings_load_sd(void)
         else if (strcmp(k, "doom_keymap") == 0)              s.doom_keymap              = v ? 1U : 0U;
         else if (strcmp(k, "wad_keep_cached") == 0)          s.wad_keep_cached          = v ? 1U : 0U;
         else if (strcmp(k, "auto_shutdown_min") == 0)        s.auto_shutdown_min        = (uint8_t)v;
-        else if (strcmp(k, "ui_lang") == 0)                  s.ui_lang                  = v ? 1U : 0U;
+        else if (strcmp(k, "show_experimental") == 0)        s.show_experimental        = v ? 1U : 0U;
     }
     uint32_t t0 = kern_time_ms();
     uint32_t problems0 = kern_patches_problem_count();
@@ -586,6 +653,22 @@ int kern_apply_settings(const lantern_settings_t *next)
     if (s.tdnr_preset >= LTDNR_COUNT) s.tdnr_preset = LTDNR_STOCK;
     if (s.home_chord_mode >= LCHORD_COUNT) s.home_chord_mode = 0U;
     if (s.doom_keymap > 1U) s.doom_keymap = 0U;
+    {
+        /* The RAW module offers 12-bit lossless and the S5RAW 2 codecs (fixed, or AUTO from
+         * lossless / HQ / STD); a legacy choice saved before (LOG, LOSSLESS10/12, packed)
+         * becomes 12-bit lossless AUTO. */
+        const uint8_t c = s.raw_codec & 0x7FU, a = s.raw_codec & 0x80U;
+        const bool s5r2 = c == S5RV_CODEC_S5R2_LL12 || c == S5RV_CODEC_S5R2_HQ || c == S5RV_CODEC_S5R2_STD ||
+                          c == S5RV_CODEC_S5R2_CMP || c == S5RV_CODEC_S5R2_V30;
+        const bool auto_ok = c == S5RV_CODEC_S5R2_LL12 || c == S5RV_CODEC_S5R2_HQ || c == S5RV_CODEC_S5R2_STD;
+        if (!s5r2 || (a && !auto_ok)) s.raw_codec = 0x80U | S5RV_CODEC_S5R2_LL12;
+    }
+    if (s.raw_crop >= S5RV_CROP_COUNT) s.raw_crop = S5RV_CROP_FULL;
+    if (s.raw_mode >= S5RV_REC_COUNT) s.raw_mode = S5RV_REC_STREAM;
+    s.raw_hud &= LRAW_HUD_DEFAULT;
+    if (s.raw_iso_model > S5R2_ISO_STEPS) s.raw_iso_model = 0U;
+    s.raw_iso_camera = s.raw_iso_camera ? 1U : 0U;
+    s.keep_boot_hook = 0U; /* always clean-unload; never re-arm boot hook */
 
     bool gr1_changed  = (s.hide_gr1 != g_settings.hide_gr1);
     bool floor_chg    = (s.tdnr_all_floor != g_settings.tdnr_all_floor);
@@ -604,6 +687,11 @@ int kern_apply_settings(const lantern_settings_t *next)
     kern_broker_set_speaker_vol(g_settings.speaker_vol);
     kern_input_set_chord_mode(g_settings.home_chord_mode);
     kern_input_set_toggle_mode(g_settings.toggle_hotkey);
+    if (kern_input_set_rec_button(g_settings.rec_bank, g_settings.rec_mask) != 0) {
+        g_settings.rec_bank = 0U;
+        g_settings.rec_mask = 0x00000800U;
+        (void)kern_input_set_rec_button(0U, 0x00000800U);
+    }
 
     if (gr1_changed && g_os_visible) {
         if (g_settings.hide_gr1) (void)kern_broker_disp_hide_gr1();
@@ -728,11 +816,19 @@ static void build_module_svc_table(lantern_svc_table_t *t, uint32_t mask, uint32
         t->disp_draw_rect    = kern_disp_draw_rect;
         t->disp_draw_text    = kern_disp_draw_text;
         t->disp_draw_text_ex = kern_disp_draw_text_ex;
+        t->disp_probe        = kern_disp_own_probe;
+        t->disp_own_set      = kern_disp_own_set;
+        t->disp_probe_log    = kern_disp_own_log;
     }
     if (mask & LANTERN_SVC_INPUT) {
         t->input_poll      = kern_input_pop;
         t->input_held_mask = kern_input_held_mask;
         t->input_flush     = kern_input_flush;
+        t->input_raw_banks       = kern_input_raw_banks;
+        t->input_rec_learn_start = kern_input_learn_rec_start;
+        t->input_rec_learn_state = kern_input_learn_rec_state;
+        t->input_rec_learn_stop  = kern_input_learn_rec_stop;
+        t->input_census          = kern_input_census;
     }
     if (mask & LANTERN_SVC_AUDIO) {
         t->audio_start     = kern_broker_audio_start;
@@ -753,11 +849,20 @@ static void build_module_svc_table(lantern_svc_table_t *t, uint32_t mask, uint32
         t->file_append   = kern_broker_file_append;
     }
     if (mask & LANTERN_SVC_CAPTURE) {
-        t->capture_regsnap       = kern_inst_capture_regsnap;
-        t->capture_regdiff       = kern_inst_capture_regdiff;
-        t->capture_reg_table     = kern_inst_reg_table;
-        t->capture_timing_sample = kern_inst_timing_sample;
-        t->capture_frame_probe   = kern_inst_frame_probe;
+        t->capture_regsnap          = kern_inst_capture_regsnap;
+        t->capture_regdiff          = kern_inst_capture_regdiff;
+        t->capture_reg_table        = kern_inst_reg_table;
+        t->capture_timing_sample    = kern_inst_timing_sample;
+        t->capture_frame_probe      = kern_inst_frame_probe;
+        t->capture_raw_probe_export = kern_inst_raw_probe_export;
+        t->capture_sd_bench         = kern_inst_sd_bench;
+        t->capture_sd_bench_prog    = kern_inst_sd_bench_prog;
+        t->capture_raw_tap_1frame   = kern_inst_raw_tap_1frame;
+        t->capture_raw_fmt_probe    = kern_raw_fmt_probe;
+        t->capture_raw_record       = kern_raw_record;
+        t->capture_audio_in_probe   = kern_raw_audio_in_probe;
+        t->capture_linux_dump       = kern_inst_linux_dump;
+        t->capture_memsnap          = kern_inst_memsnap;
     }
     if (mask & LANTERN_SVC_DATASET) {
         t->dataset_count       = kern_inst_dataset_count;
@@ -818,6 +923,8 @@ static void finish_active_module(void)
         g_err_count++;
     } else if (st == MOD_DEGRADED || st == MOD_RUNNING || st == MOD_STOPPING) {
         g_runtime_degraded = true;
+        /* Crash-safe isolation: immediately close leaked SD handles & stop audio */
+        kern_broker_file_close_all();
         snprintf(g_mod_last_err[g_active_mod_idx], sizeof(g_mod_last_err[0]),
                  "DEGRADED: failed to settle on stop");
         home_ui_set_banner("Runtime DEGRADED: module failed settle deadline", kern_get_theme()->err);
@@ -826,6 +933,7 @@ static void finish_active_module(void)
 
     if (m->release) m->release();
     if (kern_broker_audio_is_active()) kern_broker_audio_stop();
+    if (kern_broker_audrec_is_active()) kern_broker_audrec_stop();
     kern_disp_set_game_owner(false);
     kern_disp_release();
     kern_input_flush();
@@ -953,6 +1061,7 @@ int kern_launch_module(uint32_t idx)
         g_err_count++;
         if (m->release) m->release();
         if (kern_broker_audio_is_active()) kern_broker_audio_stop();
+    if (kern_broker_audrec_is_active()) kern_broker_audrec_stop();
         kern_disp_set_game_owner(false);
         kern_disp_release();
         kern_input_flush();
@@ -1158,13 +1267,10 @@ static void poll_usb_rig_cmd(void)
         case RIG_CMD_QUIT:
             if (arg0 == 1U) {
                 g_settings.tdnr_keep_on_exit = 1U;
-                g_settings.keep_boot_hook    = 1U;
-            } else {
-                g_settings.keep_boot_hook    = 0U;
             }
+            g_settings.keep_boot_hook = 0U; /* never leave a boot hook armed */
             kern_request_shutdown();
-            snprintf(out, sizeof(out), "{\"shutdown\":true,\"keep_hook\":%u}",
-                     (unsigned)g_settings.keep_boot_hook);
+            snprintf(out, sizeof(out), "{\"shutdown\":true,\"keep_hook\":0}");
             break;
         default:
             rc = -22;
@@ -1186,9 +1292,111 @@ static void poll_usb_rig_cmd(void)
 }
 
 /* ---------- Single Cooperative Shell/Kernel Step ---------- */
+/* ---------- Session log on the card ----------
+ * Each boot writes \DATA\LBLOGn.TXT (n = 0..9, kept in \DATA\LBLOG.SEQ), so the
+ * last ten sessions survive, including one that ended in a crash: new log text
+ * is appended every 3 s from the main loop (never during a RAW take, whose loop
+ * does not return here; each take also saves RAWnnn.LOG). */
+#define LOG_FILE_MAX_BYTES  (2U * 1024U * 1024U)
+#define LOG_FLUSH_TICKS     (3ULL * S5II_CNTVCT_HZ)
+static char     g_logf_path[24];
+static char     g_logf_buf[8192];
+static uint64_t g_logf_done   = 0;   /* log bytes (since boot) already on the card */
+static uint64_t g_logf_last_t = 0;
+static uint32_t g_logf_bytes  = 0;
+static uint8_t  g_logf_errors = 0;
+static int      g_logf_fd     = -1;  /* own handle: the broker's append cache serves modules */
+
+static int logf_append(const void *src, size_t n)
+{
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (g_logf_fd < 1) {
+            g_logf_fd = kern_broker_file_open(g_logf_path, LANTERN_FMODE_APPEND, NULL, 0);
+            if (g_logf_fd < 1) { g_logf_fd = -1; return -5; }
+        }
+        size_t wrote = 0;
+        int rc = kern_broker_file_write_fd(g_logf_fd, src, n, &wrote);
+        if (rc == 0 && wrote == n) return kern_broker_file_sync(g_logf_fd);
+        /* The handle may have been closed under us (close_all): reopen once. */
+        (void)kern_broker_file_close(g_logf_fd);
+        g_logf_fd = -1;
+    }
+    return -6;
+}
+
+static void logf_close(void)
+{
+    if (g_logf_fd >= 1) (void)kern_broker_file_close(g_logf_fd);
+    g_logf_fd = -1;
+}
+
+void kern_log_open_sd(void)
+{
+    char seq_txt[8] = { 0 };
+    size_t got = 0;
+    uint32_t seq = 0;
+    if (kern_broker_file_read("\\DATA\\LBLOG.SEQ", seq_txt, sizeof(seq_txt) - 1U, &got) == 0 && got > 0U) {
+        seq_txt[got] = '\0';
+        seq = (parse_u32_simple(seq_txt) + 1U) % 10U;
+    }
+    snprintf(seq_txt, sizeof(seq_txt), "%u\n", (unsigned)seq);
+    (void)kern_broker_file_write("\\DATA\\LBLOG.SEQ", seq_txt, strlen(seq_txt), NULL, 0);
+
+    snprintf(g_logf_path, sizeof(g_logf_path), "\\DATA\\LBLOG%u.TXT", (unsigned)seq);
+    int n = snprintf(g_logf_buf, sizeof(g_logf_buf), "=== %s session log %u ===\n",
+                     LANTERN_VERSION_STR, (unsigned)seq);
+    /* A fresh file (write truncates); later text is appended. */
+    if (kern_broker_file_write(g_logf_path, g_logf_buf, (size_t)n, NULL, 0) != 0) {
+        g_logf_path[0] = '\0';
+        return;
+    }
+    g_logf_bytes  = (uint32_t)n;
+    g_logf_done   = 0;
+    g_logf_errors = 0;
+    lantern_log_printf("LOG: this session is saved to %s\n", g_logf_path);
+    kern_log_flush_sd(true);
+}
+
+void kern_log_flush_sd(bool force)
+{
+    if (!g_logf_path[0]) return;
+    uint64_t now = lantern_cntvct();
+    if (!force && now - g_logf_last_t < LOG_FLUSH_TICKS) return;
+    g_logf_last_t = now;
+    for (int i = 0; i < 64; i++) {
+        uint64_t skipped = 0;
+        size_t n = lantern_log_copy_since(g_logf_done, g_logf_buf, sizeof(g_logf_buf), &skipped);
+        if (skipped > 0ULL) {
+            char note[80];
+            int m = snprintf(note, sizeof(note), "\n[%llu B of log left RAM before reaching the card]\n",
+                             (unsigned long long)skipped);
+            (void)logf_append(note, (size_t)m);
+            g_logf_done += skipped;
+        }
+        if (n == 0U) break;
+        if (g_logf_bytes + n > LOG_FILE_MAX_BYTES) {
+            static const char k_full[] = "\n[session log reached 2 MiB: stopped here]\n";
+            (void)logf_append(k_full, sizeof(k_full) - 1U);
+            logf_close();
+            g_logf_path[0] = '\0';
+            return;
+        }
+        if (logf_append(g_logf_buf, n) != 0) {
+            if (++g_logf_errors >= 3U) { logf_close(); g_logf_path[0] = '\0'; } /* card gone: stop trying */
+            return;
+        }
+        g_logf_errors = 0;
+        g_logf_done  += n;
+        g_logf_bytes += (uint32_t)n;
+    }
+    /* Close after each flush so no DFS handle stays dangling open if power is cut unexpectedly. */
+    logf_close();
+}
+
 bool kern_step_once(void)
 {
     g_heartbeat++;
+    kern_log_flush_sd(false);
     kern_input_poll_hw();
     poll_usb_rig_cmd();
 
@@ -1250,8 +1458,8 @@ bool kern_step_once(void)
         home_ui_tick();
     }
 
-    /* Keep stock GR1/GR2 overlays hidden if camera UI re-enables them while OS is visible */
-    if (g_settings.hide_gr1 && (g_heartbeat & 0x07U) == 0U) {
+    /* Keep stock GR1/GR2 overlays (AF boxes, peaking, camera OSD) hidden every tick (<0.2 us) */
+    if (g_settings.hide_gr1) {
         kern_broker_disp_keep_gr1_hidden();
     }
 
@@ -1309,7 +1517,8 @@ void lantern_kernel_boot_common(uint64_t loaded_bytes, uint64_t param0)
     g_settings.speaker_vol       = 6U;
     g_settings.hide_gr1          = (param0 & LANTERN_PARAM_HIDE_GR1) ? 1U : 0U;
     g_settings.ui_large_font     = 1U;
-    g_settings.theme_id          = LTHEME_MIDNIGHT;
+    g_settings.theme_id          = LTHEME_SLATE_MONO; /* Clean Leica/ARRI Monochrome default! */
+    g_settings.show_experimental = 0U;                /* Experimental patches hidden until unlocked in Settings */
     g_settings.doom_warp_e1m1    = (param0 & LANTERN_PARAM_DOOM_WARP) ? 1U : 0U;
     g_settings.doom_keymap       = 0U;
     g_settings.home_chord_mode   = LCHORD_BOTH;
@@ -1321,9 +1530,19 @@ void lantern_kernel_boot_common(uint64_t loaded_bytes, uint64_t param0)
     g_settings.tdnr_preset       = LTDNR_STOCK;
     g_settings.tdnr_all_floor    = 1U;                /* Patch NR 0..7 floor slots */
     g_settings.tdnr_keep_on_exit = 0U;                /* Restore stock on full exit */
-    g_settings.keep_boot_hook    = 1U;                /* v1.3: Auto-arm AF-ON+DISP SD reboot on manual UI exit */
+    g_settings.keep_boot_hook    = 0U;                /* Safe mode: ALWAYS cleanly unload & unhook on exit */
     g_settings.show_isp_bar      = 1U;
-    g_settings.ui_lang           = 1U;                /* Default Traditional Chinese */
+    g_settings.raw_codec         = 0x80U | S5RV_CODEC_S5R2_LL12; /* 12-bit lossless, AUTO: HQ when behind */
+    g_settings.raw_crop          = S5RV_CROP_FULL;               /* FULL 3:2 Open Gate */
+    g_settings.raw_mode          = S5RV_REC_STREAM;
+    g_settings.raw_audio         = 1U;
+    g_settings.raw_split         = 0U;               /* one file per take (exFAT) */
+    g_settings.raw_hud           = LRAW_HUD_DEFAULT;
+    g_settings.raw_iso_model     = s5r2_iso_model_of(640U); /* used when the camera's ISO is unreadable */
+    g_settings.raw_iso_camera    = 1U;                      /* follow the camera's ISO */
+    g_settings.rec_bank          = 0U;
+    g_settings.ui_lang           = 1U;
+    g_settings.rec_mask          = 0x00000800U;             /* until learned in Settings */
     rebuild_active_theme();
 
     uint32_t dur_sec = (uint32_t)(param0 & LANTERN_PARAM_DUR_MASK);
@@ -1340,6 +1559,8 @@ void lantern_kernel_boot_common(uint64_t loaded_bytes, uint64_t param0)
     kern_inst_init((void *)LANTERN_DATASET_BASE, LANTERN_DATASET_SIZE,
                    (void *)LANTERN_EXPORT_BASE, LANTERN_EXPORT_SIZE,
                    (void *)LANTERN_FRAME_POOL_BASE, LANTERN_FRAME_POOL_SIZE);
+    kern_raw_rec_init((void *)LANTERN_FRAME_POOL_BASE, LANTERN_FRAME_POOL_SIZE,
+                      (void *)LANTERN_EXPORT_BASE, LANTERN_EXPORT_SIZE);
 #else
     lantern_libc_init(0, LANTERN_KHEAP_SIZE, 0, LANTERN_DOOM_ARENA_SIZE, 0, LANTERN_LOG_SIZE);
     g_status = &g_host_status;
@@ -1348,6 +1569,8 @@ void lantern_kernel_boot_common(uint64_t loaded_bytes, uint64_t param0)
     kern_inst_init(g_host_dataset_mem, sizeof(g_host_dataset_mem),
                    g_host_export_mem, sizeof(g_host_export_mem),
                    g_host_frame_pool, sizeof(g_host_frame_pool));
+    kern_raw_rec_init(g_host_frame_pool, sizeof(g_host_frame_pool),
+                      g_host_export_mem, sizeof(g_host_export_mem));
 #endif
 
     memset(g_status, 0, sizeof(*g_status));
@@ -1388,25 +1611,27 @@ void lantern_kernel_boot_common(uint64_t loaded_bytes, uint64_t param0)
     kern_input_init(param0);
     kern_input_set_chord_mode(g_settings.home_chord_mode);
     kern_input_set_toggle_mode(g_settings.toggle_hotkey);
+    if (kern_input_set_rec_button(g_settings.rec_bank, g_settings.rec_mask) != 0) {
+        g_settings.rec_bank = 0U;
+        g_settings.rec_mask = 0x00000800U;
+        (void)kern_input_set_rec_button(0U, 0x00000800U);
+    }
     /* Show what is happening while the card is read and saved patches are applied. */
     {
         const lantern_theme_t *th = kern_get_theme();
         kern_disp_clear(th->bg);
-        kern_disp_draw_text_ex(16, 8, LANTERN_VERSION_STR, th->fg, LCOL_TRANSP, 2, 2);
-        kern_disp_draw_text_ex(40, 200,
-            os_tr("Loading settings and patches from the SD card...", "正在從 SD 記憶卡載入設定與修補..."),
-            th->fg, LCOL_TRANSP, 1, 2);
+        kern_disp_draw_text_ex(16, 12, LANTERN_VERSION_STR, th->fg, LCOL_TRANSP, 2, 2);
+        kern_disp_draw_text_ex(28, 210, "Loading settings & patches...", th->fg, LCOL_TRANSP, 2, 2);
         kern_disp_commit();
     }
     /* Auto-load saved user config from \DATA\BULBCFG.TXT if present on SD card */
     uint32_t boot_problems0 = kern_patches_problem_count();
     (void)kern_settings_load_sd();
+    kern_log_open_sd();
     home_ui_init();
     if (kern_patches_problem_count() != boot_problems0) {
         char note[96];
-        snprintf(note, sizeof(note), "%s%s",
-                 os_tr("Saved patch failed: ", "已儲存修補套用失敗："),
-                 kern_patches_last_note());
+        snprintf(note, sizeof(note), "Saved patch failed: %s", kern_patches_last_note());
         home_ui_set_banner(note, kern_get_theme()->err);
     }
     home_ui_render();
@@ -1434,15 +1659,17 @@ void lantern_kernel_teardown_common(bool is_bg_task)
         kern_isp_restore_all_stock();
     }
     kern_broker_audio_stop();
+    kern_broker_audrec_stop();
     (void)kern_broker_disp_restore_gr1();
     kern_input_shutdown(is_bg_task);
+    kern_disp_own_shutdown();
     kern_disp_clear_port2_transparent();
     lantern_wad_window_reclaim();
     lantern_doom_arena_reset();
 
-    if (g_settings.keep_boot_hook) {
-        kern_input_install_btn_boot_hook();
-    }
+    /* Safe clean-unload: never install a boot hook on exit; TSK4302 and code cave
+     * trampoline are restored to stock by kern_input_shutdown(). */
+    g_settings.keep_boot_hook = 0U;
 
     if (g_status) {
         g_status->exit_code = 0;
@@ -1451,6 +1678,8 @@ void lantern_kernel_teardown_common(bool is_bg_task)
     }
     lantern_log_printf("KERN: clean shutdown complete (uptime=%u ms)\n",
                        (unsigned)kern_time_ms());
+    kern_log_flush_sd(true);
+    logf_close();
 }
 
 #ifndef LANTERN_HOST_TEST

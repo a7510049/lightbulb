@@ -77,7 +77,7 @@ For every LPDDR4 address in the physical DRAM window (`PA 0x4_0000_0000 .. 0x6_F
 | `0x1_1464_E280 .. 0x1_17D3_47EF` | `0x4_1464_E280 .. 0x4_17D3_47EF` | 54.90 MiB | RTOS BSS, Core 0–3 stacks, DISP plane tables (`0x17CE_18C0/1D30/1F30`), DFS tables (`0x15D4_8A38`) | **NO** |
 | `0x1_17D3_4800 .. 0x1_1BF9_04FF` | `0x4_17D3_4800 .. 0x4_1BF9_04FF` | 66.35 MiB | RTOS dynamic heap | **NO** |
 | `0x1_1CA3_9000 .. 0x1_1FCD_FFFF` | `0x4_1CA3_9000 .. 0x4_1FCD_FFFF` | ~50.6 MiB | Secondary RTOS app code (`compress_pr` / `postboot` `0x1EE9_9F00+`, DISP/AUD/ISP/DFS/TSK4302) | **ONLY verified project hook `0x1_1D0A_BA10` (with stock check + auto-restore)** |
-| **`0x1_1FCF_0000 .. 0x1_1FCF_02CF`** | **`0x4_1FCF_0000 .. 0x4_1FCF_02CF`** | **720 B** | **Zero cave** (Stage-1 loader `0x000..0x1EF`, params/saves/trampoline `0x200..0x2CF`) | **YES** |
+| **`0x1_1FCF_0000 .. 0x1_1FCF_02CF`** | **`0x4_1FCF_0000 .. 0x4_1FCF_02CF`** | **720 B** | **Zero cave** (Stage-1 loader `0x000..0x1EF`, params/saves/trampoline `0x200..0x2CF`; `0x230..0x23F` display-commit trampoline of the Display Probe, `0x270..0x27F` TSK4302 trampoline) | **YES** |
 | `0x1_1FCF_02D0` | `0x4_1FCF_02D0` | 4 B | Live `op 0x66` handler entry (stock `0xAA0003E4`; armed branch `0x17FFFF4C`, self-restored on entry) | **1-word trigger** |
 | `0x1_1FCF_0400 .. 0x1_1FD7_FFFF` | `0x4_1FCF_0400 .. 0x4_1FD7_FFFF` | ~576 KiB | **LIVE SERVICE HANDLERS & USB MASTER DISPATCHER (`0x1_1FCF_2230`)** | **NO** (live code; writes can crash the USB link) |
 | `0x1_2314_C000 .. 0x1_2315_C7FF` | `0x4_2314_C000 .. 0x4_2315_C7FF` | 66 KiB | Core 0 USB Mode 4 RX/TX DMA buffers | **NO** |
@@ -107,6 +107,8 @@ In Service Mode (`04DA:2370`), the Linux video recorder is inactive and the enti
 | `0x1_C8C0_F000 .. 0x1_C8C0_F0FF` | `0x4_C8C0_F000 .. 0x4_C8C0_F0FF` | 256 B | `s5ii_telemetry_t` (`56 B` active) | Target writes via `0x4_`; host reads via **`op 0x75`** (`0x1_C8C0_F000`) |
 | `0x1_C8C0_F100 .. 0x1_C8C0_F1FF` | `0x4_C8C0_F100 .. 0x4_C8C0_F1FF` | 256 B | `s5ii_keyring_t` (USB keyboard + clean-exit mailbox) | Host writes via **`op 0x76`** (`0x1_C8C0_F100`); target reads/writes via `0x4_` |
 | `0x1_C8C1_0000 .. 0x1_CDBE_0000` | `0x4_C8C1_0000 .. 0x4_CDBE_0000` | ~79.9 MiB | Unallocated high-ring headroom | Empirical; test before relying on addresses above `0x1_C8C1_0000` |
+
+Lightbulb OS uses this headroom (see `s5ii_os/include/lantern_mem.h`): display back buffer `0x1_C8C5_0000`, RAW frame pool `0x1_C8D6_0000 .. 0x1_CD96_0000`, and the private GR0 scanout buffer of the own-GR0 experiment `0x1_CD96_0000 .. 0x1_CDA9_0000` (one stock-sized Port-2 buffer).
 
 ### Why Earlier Notes Mentioned a "~28 MiB Ring Limit" (`proven` resolution)
 

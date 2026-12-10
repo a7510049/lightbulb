@@ -247,8 +247,10 @@ bool kern_patches_addr_allowed(uint8_t kind, uintptr_t addr, uint32_t span_bytes
             { 0x1CB4A2A0U, 0x1CB4A2E0U }, { 0x1CE59DD0U, 0x1CE5A0D0U }, { 0x1D14E300U, 0x1D14E340U },
             { 0x1D14F800U, 0x1D14F840U }, { 0x1D153B70U, 0x1D153E00U }, { 0x1D157B20U, 0x1D157B50U },
             { 0x1D158420U, 0x1D158450U }, { 0x1D15AF40U, 0x1D15AF60U }, { 0x1D15BC20U, 0x1D15BC50U },
-            { 0x1D253010U, 0x1D253050U }, { 0x1D2ACA20U, 0x1D2ACE00U }, { 0x1D2AEA10U, 0x1D2AEA50U },
-            { 0x1D2AEE70U, 0x1D2AEE90U }, { 0x1D2F5750U, 0x1D2F5780U }, { 0x1D3287E0U, 0x1D328820U },
+            { 0x1D253010U, 0x1D253050U }, { 0x1D2AC41CU, 0x1D2AC428U }, { 0x1D2ACA20U, 0x1D2ACE00U },
+            { 0x1D2AEA10U, 0x1D2AEA50U },
+            { 0x1D2AEE70U, 0x1D2AEE90U }, { 0x1D2F5750U, 0x1D2F5780U }, { 0x1D325440U, 0x1D325480U },
+            { 0x1D3287E0U, 0x1D328820U }, { 0x1D363B50U, 0x1D363BC4U },
             { 0x1F5372A0U, 0x1F5374D0U }, { 0x1F560AA0U, 0x1F560AB0U }, { 0x1F7A3388U, 0x1F7A3398U },
             { 0x1F8DCD58U, 0x1F8DCD68U },
         };
@@ -272,6 +274,7 @@ bool kern_patches_addr_allowed(uint8_t kind, uintptr_t addr, uint32_t span_bytes
         if (addr >= 0x11CB4A9F0UL && end <= 0x11CB4AA80UL) return true; /* Recording menu pointers */
         if (addr >= 0x11D001AE0UL && end <= 0x11D001D60UL) return true; /* Whitelist pointers */
         if (addr >= 0x11DC22600UL && end <= 0x11DC40800UL) return true; /* Bitrate and encoder settings */
+        if (addr >= 0x11DCA7200UL && end <= 0x11DCAA540UL) return true; /* Gaia HEVC RC pipe tables (FHD HFR) */
         if (addr >= 0x11DD08000UL && end <= 0x11DD17800UL) return true; /* HEVC Master Mode + TILE tables */
         if (addr >= 0x11EAB4C00UL && end <= 0x11EAB4F00UL) return true; /* Sensor mode per slot */
         if (addr >= 0x11EABEF00UL && end <= 0x11EABF1B0UL) return true; /* Sensor crop table */

@@ -7,7 +7,7 @@
 <meta name="description" content="Lightbulb: extra recording modes, internal processing off and higher bitrates for the Panasonic Lumix S5 II on firmware 3.7. Install guide, quirks and docs.">
 <meta name="theme-color" content="#000000">
 <meta property="og:title" content="Lightbulb for the Lumix S5 II">
-<meta property="og:description" content="Extra recording modes, noise reduction off and higher bitrates, all in RAM. Firmware 3.7 only.">
+<meta property="og:description" content="Extra recording modes, noise reduction off and higher bitrates, in RAM. Firmware 3.7 only.">
 <meta property="og:type" content="website">
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/serif-regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -30,6 +30,7 @@
       <a href="#install">Install</a>
       <a href="#start">Start</a>
       <a href="#use">Use it</a>
+      <a href="#raw">RAW</a>
       <a href="#modes">Modes</a>
       <a href="#patches">Patches</a>
       <a href="#quirks">Quirks</a>
@@ -42,9 +43,9 @@
 <main class="wrap" id="top">
 
   <div class="hero">
-    <div class="glow"><img src="img/icon.svg" alt="" width="112" height="112"></div>
+    
     <h1>Lightbulb</h1>
-    <p class="lede">Full-sensor recording modes, noise reduction off and higher bitrates for the Lumix S5&nbsp;II. Runs in RAM.</p>
+    <p class="lede">12-bit lossless RAW video, full-sensor recording modes, noise reduction off and higher bitrates for the Lumix S5&nbsp;II, in RAM.</p>
     <div class="actions">
       <a class="btn btn-primary" href="#install">Install</a>
       <a class="btn btn-secondary" href="https://github.com/LoredCast/lightbulb/releases/latest">Download <small data-v="studio">Studio</small></a>
@@ -61,6 +62,7 @@
     <figure><img src="img/sd.webp" alt="Studio's SD card tab, offering to install Lightbulb" width="390" height="844" loading="lazy"><figcaption>SD card</figcaption></figure>
     <figure><img src="img/camera.webp" alt="Studio's Camera tab with the Start Lightbulb button" width="390" height="844" loading="lazy"><figcaption>Camera</figcaption></figure>
     <figure><img src="img/patches.webp" alt="Studio's Patches tab with Apply and Preview" width="390" height="844" loading="lazy"><figcaption>Patches</figcaption></figure>
+    <figure><img src="img/raw.webp" alt="Studio's RAW tab playing a 12-bit lossless clip" width="390" height="844" loading="lazy"><figcaption>RAW</figcaption></figure>
   </div>
 
 
@@ -152,6 +154,30 @@ sudo udevadm control --reload</code></pre></div>
   </section>
 
   <!-- ============================================================ -->
+  <section id="raw">
+    <h2>RAW video</h2>
+    <p class="intro">On the camera: <em>RAW VIDEO</em> on the Home screen. It records the sensor's 12-bit data to the SD card; Studio's <em>RAW</em> tab plays the clips and exports CinemaDNG for DaVinci Resolve.</p>
+    <img class="screen" src="img/raw_menu.webp" alt="The RAW VIDEO menu on the camera, set to 12-bit lossless AUTO" width="1080" height="720" loading="lazy">
+    <div class="table">
+      <table>
+        <thead><tr><th>Codec</th><th>Use</th></tr></thead>
+        <tbody>
+          <tr><td>12-bit lossless AUTO<span class="sub">Default. Frames the card can't keep up with are stored as HQ</span></td><td><span class="st ok">Almost always</span></td></tr>
+          <tr><td>12-bit lossless<span class="sub">Never less; frames are dropped if the card falls behind</span></td><td>Short takes</td></tr>
+          <tr><td>AUTO HQ, AUTO STD<span class="sub">Noise-level compression, steps down when needed</span></td><td>Long takes, full Open Gate</td></tr>
+          <tr><td>HQ, STD, CMP, V30<span class="sub">Fixed, from finest to smallest</span></td><td>Known file size</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <dl class="facts">
+      <dt>3K 2.39:1</dt><dd>2984×1248 records steady 23.98p in every codec. Set the camera to 24p.</dd>
+      <dt>Full 3:2</dt><dd>2984×1992 reaches 15 to 22 fps: SD cards write at most about 37&nbsp;MB/s here.</dd>
+      <dt>REC button</dt><dd>Starts and stops RAW recording. If it doesn't, <em>Settings → REC Button</em> learns it in one press.</dd>
+      <dt>Card</dt><dd>Run <em>SD card speed test</em> once per card.</dd>
+    </dl>
+  </section>
+
+  <!-- ============================================================ -->
   <section id="modes">
     <h2>Recording modes</h2>
     <p class="intro">10-bit H.265 4:2:0 from the full sensor.</p>
@@ -159,16 +185,19 @@ sudo udevadm control --reload</code></pre></div>
       <table>
         <thead><tr><th>Mode</th><th>State</th></tr></thead>
         <tbody>
-          <tr><td>6K XPan<span class="sub">3840×1600 · 50/60p</span></td><td><span class="st part">60p stops after seconds</span></td></tr>
+          <tr><td>6K XPan 2.40:1 crop<span class="sub">3840×1600, 4096×1728 · 48p</span></td><td><span class="st ok">Tested</span></td></tr>
+          <tr><td>6K XPan full width 8:3<span class="sub">3840×1440, 4096×1536 · 48p</span></td><td><span class="st ok">Tested</span></td></tr>
           <tr><td>3K Open Gate<span class="sub">2880×1920 · 50/60p</span></td><td><span class="st ok">Tested at 60p</span></td></tr>
           <tr><td>3K Open Gate<span class="sub">2880×1920 · 48p</span></td><td><span class="st ok">Tested</span></td></tr>
           <tr><td>Full-frame 12-bit 4K<span class="sub">3840×2160 · 48p</span></td><td><span class="st ok">Tested</span></td></tr>
           <tr><td>2K Open Gate<span class="sub">1920×1280 · 100/120p</span></td><td><span class="st ok">Tested at 120p</span></td></tr>
           <tr><td>Full height 4:3<span class="sub">2560×1920 · 48/50p</span></td><td><span class="st part">8 px strip</span></td></tr>
-          <tr><td>6K XPan<span class="sub">3840×1600, 4096×1728 · 48p</span></td><td><span class="st no">Not tested</span></td></tr>
+          <tr><td>6K XPan 2.40:1 crop<span class="sub">3840×1600 · 50/60p</span></td><td><span class="st part">Not tested; try 50p</span></td></tr>
+          <tr><td>6K XPan full width 8:3<span class="sub">3840×1440 · 50/60p</span></td><td><span class="st part">Not tested; try 50p</span></td></tr>
           <tr><td>6K XPan<span class="sub">5952×2304 · 24p</span></td><td><span class="st no">Not tested</span></td></tr>
           <tr><td>3K Open Gate<span class="sub">2880×1920 · 24p</span></td><td><span class="st no">Not tested</span></td></tr>
-          <tr><td>3K CinemaScope<span class="sub">2880×1152 · 100/120p</span></td><td><span class="st no">Not tested</span></td></tr>
+          <tr><td>3K CinemaScope<span class="sub">2880×1152 · 100/120p</span></td><td><span class="st ok">Tested at 120p</span></td></tr>
+          <tr><td>3K CinemaScope, 3 pipes<span class="sub">2880×1152 · 100/120p · against the smearing</span></td><td><span class="st ok">Tested at 120p</span></td></tr>
           <tr><td>3K UltraScope<span class="sub">2880×960 · 100/120p</span></td><td><span class="st no">Not tested</span></td></tr>
           <tr><td>2K Open Gate<span class="sub">1920×1280 · 50/60p</span></td><td><span class="st no">Not tested</span></td></tr>
         </tbody>
@@ -249,9 +278,9 @@ sudo udevadm control --reload</code></pre></div>
     <h2>Quirks</h2>
     <dl class="facts">
       <dt>Power switch</dt><dd>Doesn't clear anything. Only a battery pull does.</dd>
-      <dt>Stock sizes</dt><dd>Each mode borrows a stock size, which may fail to record while the mode is on: 4K/C4K (XPan and 3K Open Gate 48–60p), Full HD (2K Open Gate, 3K Scope modes), 3.3K (Full height), 5.9K (XPan 24p), 6K Open Gate (3K Open Gate 24p).</dd>
+      <dt>Stock sizes</dt><dd>Each mode borrows a stock size, which may fail to record while the mode is on: 4K/C4K (XPan and 3K Open Gate 48–60p), Full HD (2K Open Gate, 3K Scope modes), 3.3K (Full height), 5.9K (XPan 24p), 6K Open Gate (3K Open Gate 24p). The 4:2:2 entry a mode renames is replaced by the mode in the MOV list; it recorded green.</dd>
       <dt>Exclusive pairs</dt><dd>Some modes and patches can't be on together. Switching one on switches the other off.</dd>
-      <dt>Live view</dt><dd>Can look stretched in full-sensor modes. The file is right.</dd>
+      <dt>Live view</dt><dd>Custom non-16:9 modes (Open Gate, 4:3, XPan, CinemaScope) now remap live view aspect automatically in Studio 2.4.1 / OS 1.7.1.</dd>
       <dt>Full height 4:3</dt><dd>An 8-pixel column in the middle is repeated.</dd>
       <dt>USB</dt><dd>Slow and can time out. Reconnect the cable. Changing patches on the camera is faster.</dd>
       <dt>Cards</dt><dd>600 Mbps and up needs V90.</dd>

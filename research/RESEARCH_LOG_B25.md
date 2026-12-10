@@ -156,3 +156,75 @@ Demosaic, defect-pixel correction and compression always stay on. RAW is the onl
 - The rest changes with the camera's settings: bits 1 and 2 and the strength in byte 3 (both paths), byte 2 (four 2-bit fields, setup path), bits 0 and 1 of byte 1 (small setters at `0x1_1DAB_3370` to `…3500`). The words read `0x05110004`, `0x00110004`, `0x08110005` in the 11-28 dump and `0x05110005`, `0x00550005`, `0x08550005` in a backup from 12-03. `[PROVEN]`
 - The other functions that load these pointers (`0x1_1DAC_23D4`, `0x1_1DAC_609C`, `0x1_1DAC_3E9C` and their twins) only read them. `[PROVEN]`
 - Studio compared and restored the whole word. Any change by the camera between the write and the read-back counted as a failure, and Restore put back old values for the camera's own fields. Studio and Lightbulb OS now compare and restore only the bits a read-modify-write patch owns (bit 0 here). `[PROVEN]` by tests, not yet on the camera.
+
+## 6K XPan files are stretched vertically
+
+- Measured on clips where the camera did not move between modes (books, 2026-12-03 20:01–20:11; stove, 12-05 00:03–00:06). A region of one clip is searched in the other over size and over the ratio of horizontal to vertical scale. Ratio 1.000 means the same shape. `[PROVEN]`
+
+| From | To | Match | Vertical scale | Horizontal / vertical |
+|---|---|---|---|---|
+| stock 4K 30p (9006) | stock 4K 30p (9007), control | 0.988 | 0.999 | 1.001 |
+| stock 4K 30p (9006) | stock 6K Open Gate (9004), control | 0.967 | 1.557 | 1.001 |
+| stock 4K 30p (9006) | 6K XPan 48p 3840×1600 (9009) | 0.990 | 1.133 | **0.889** |
+| stock 6K Open Gate (9004) | 6K XPan 48p 3840×1600 (9009) | 0.968 | 0.726 | **0.891** |
+| full-frame 12-bit 4K 48p (9024) | 6K XPan 60p 3840×1600 (9022) | 0.945 | 1.171 | **0.894** |
+| full-frame 12-bit 4K 48p (9024) | Full height 48p (9023) | 0.954 | 0.704 | 1.026 |
+| full-frame 12-bit 4K 48p (9024) | 2K Open Gate 120p (9025) | 0.931 | 0.439 | 0.988 |
+
+- The camera scales the mode's crop-table size to the file size, separately in each direction. XPan writes a 5952×2208 crop (2.70:1) and records 3840×1600 (2.40:1): horizontal 3840/5952 = 0.645, vertical 1600/2208 = 0.725, ratio 0.890. Against stock 6K Open Gate the measured scales are 0.647 and 0.726. `[PROVEN]`
+- So XPan files have the full sensor width, but the picture is 12% too tall. The 4096×1728 entry uses the same crop, ratio 0.879. `[INFERRED]` from the same rule; no clip with a still camera.
+- B23's "the recordings are not stretched" and the mode descriptions' "unstretched" are wrong for XPan 48p and 50/60p.
+- The other modes write a crop with the same shape as the file: 3K Open Gate and 2K Open Gate 5952×3968, Full height 5312×3984, full-frame 12-bit 4K 5952×3348, 3K CinemaScope 5760×2304, 3K UltraScope 5760×1920, XPan 24p 5952×2304 at 1:1. `[INFERRED]` correct; Full height and 2K Open Gate measured within 3% on the stove clips, CinemaScope and UltraScope not measured (no clips with a still camera).
+- Existing XPan files can be fixed without re-encoding by marking the pixels 155:138 wide (3840×1600) or 837:736 (4096×1728), which displays 2.70:1: `ffmpeg -i IN.MOV -map 0:v -map 0:a -c copy -bsf:v hevc_metadata=sample_aspect_ratio=155/138 -aspect 5952:2208 OUT.MOV`.
+
+## XPan 48p clips (`PS529050`–`PS529056`, 2026-12-06): UHD fixed, C4K hardcoded `4128×2176` crop found
+
+- Measured on a planar drawn circle on the floor (controls 55/56: `W/H = 0.988` / `1.013`): `[PROVEN]`
+  - Clip 50 (old `6k_xpan_48p`, `3840×1600`): `W/H = 0.927` (`-7.4%` H / `+8.0%` V, vertical stretch confirmed).
+  - Clip 51 (`6k_xpan240_48p`, UHD `3840×1600`): `W/H = 0.972` (`-2.9%`, neutral — **fixed!**).
+  - Clip 53 (`6k_xpan83_48p`, UHD `3840×1440`): `W/H = 1.022` (`+2.2%`, neutral — **fixed!**).
+  - Clip 52 (`6k_xpan240_48p`, C4K `4096×1728`): `W/H = 1.270` (`+27.0%` horizontal stretch + ~1.4× zoom-in).
+  - Clip 54 (`6k_xpan83_48p`, C4K `4096×1536`): `W/H = 1.340` (`+33.9%` horizontal stretch + ~1.4× zoom-in).
+- **Root cause for C4K (`0x0094`) found in `rtdump.bin`:** the APS-C (`grp=5`) crop getter `0x1_1D2A_C3C0` (single caller `0x1_1D2A_CA88`) checks for C4K at `0x1_1D2A_C3E0..C3E8` and branches to hardcoded `0x1_1D2A_C41C: mov w0, #4128` / `0x1_1D2A_C424: mov w0, #2176`, completely bypassing `ISP_CROP[grp=5][4]` (`0x1_1EAB_F118`). `[PROVEN]`
+  - `(4096/4128) / (1728/2176) = 1.250` (`+25%` H stretch, matches Clip 52's `+27%` + zoom-in).
+  - `(4096/4128) / (1536/2176) = 1.406` (`+41%` H stretch, matches Clip 54's `+34%` ring / `+42%` cap + zoom-in).
+- **Fix:** `_xpan48_ops` now also patches `0x1_1D2A_C41C` (`crop_c4k[0]`: `5456` for 2.40:1, `5952` for 8:3) and `0x1_1D2A_C424` (`crop_c4k[1]`: `2304` for 2.40:1, `2232` for 8:3).
+- **Live-view aspect patch (`lv_aspect`) removed:** overriding `0x1_1D2A_E4F0/518` & `0x1_1D2A_AA2C` (`aspect_to_wh`) had little visible effect on the LCD live-view image (that path mainly drives frame/guide overlays, while the live-view compositor uses a separate path). Removed so there is no extra separate live-view patch to toggle. `[PROVEN]` from camera test.
+
+## XPan 48p retest (`PS529057`–`PS529061`, 2026-12-06): all 4 variants confirmed neutral
+
+- Top-down circular reference (black cap, 3-frame ellipse mean, plus faint floor-ring cross-check `1.015 / 1.011 / 1.011` on clips 58/59/61): `[PROVEN]`
+  - Clip 57 (`5952×3968`, 6K Open Gate reference): `W/H = 0.9889` (`0.0%` baseline, unstretched within `1.1%`).
+  - Clip 58 (`6k_xpan240_48p`, UHD `3840×1600`): `W/H = 0.9940` (`+0.5%` vs OG, neutral).
+  - Clip 59 (`6k_xpan240_48p`, C4K `4096×1728`): `W/H = 0.9939` (`+0.5%` vs OG, fixed from `1.270`).
+  - Clip 60 (`6k_xpan83_48p`, UHD `3840×1440`): `W/H = 0.9955` (`+0.7%` vs OG, neutral).
+  - Clip 61 (`6k_xpan83_48p`, C4K `4096×1536`): `W/H = 0.9982` (`+0.9%` vs OG, fixed from `1.340`).
+- Checked all 6 code references to `ISP_CROP` (`0x1_1EAB_EFE0`) in `rtdump.bin` (`0x1_1D2A_C438`, `D010`, `D4B8`, `D610`, `E640`, `E6D8`): only the APS-C C4K (`0x0094`) path at `0x1_1D2A_C41C`/`C424` bypassed the table for video recording. All other recording modes (`6k_xpan_24p`, `3k_og_*`, `full_height_48p`, `ff_12bit_48p`, `2k_og_*`, `3k_scope_hfr`, `3k_ultra_hfr`) read `ISP_CROP` directly with matching crop-to-file ratios. `[PROVEN]`
+- Promoted `6k_xpan240_48p` and `6k_xpan83_48p` out of Experimental into Tested in Studio 2.4.0 / Lightbulb OS 1.7, and retired the obsolete 12%-stretched `6k_xpan_48p` and `6k_xpan_60p` from Studio/OS (`30` modes total). `6k_xpan240_60p` and `6k_xpan83_60p` stay in Experimental until 50p/59.94p stability is tested.
+
+## True Live View candidates on `nightly` (2026-12-06, `rtdump.elf` + `s5unlockv2` comparison)
+
+- Compared `s5unlockv2`'s working live-view letterboxing (`hook_lv` at `0x0679FA9A` on S5, remapping packed `(h<<16)|w` aspect `16:9`/`256:135` without touching `get_movie_aspect`) against S5 II FW 3.7 `rtdump.elf`: `[PROVEN]` in code, `[UNKNOWN]` on camera.
+- Full S5 II live-view display plane chain:
+  `0x1_1D37_5800` (aspect enum) -> `0x1_1D36_3B20` (maps enum to `(w,h)`, only 2 callers `0x1_1D25_53E0/524`, no `0x900` case: `0x600 -> 256:135` at `B5C/B64`, default `-> 16:9` at `BB4/BBC`) -> `0x1_1D25_07A0` -> `0x1_1D14_8720` (IPC to `img_ctrl_mon_sub.c`) -> `0x1_1D32_54E0` (`panel_calc_rect`, called 4× for LCD/EVF/HDMI) -> `0x1_1D32_5440` (`disp_letterbox_wrapper`, 10 live-view callers) -> `0x1_1D32_5370` (`calc_letterbox_rect`, computes centered letterbox/pillarbox plane rect from `x1=(panel_h<<32)|panel_w` and `x2=(content_h<<32)|content_w`).
+- Bundled both candidates into `_lv_aspect_ops()` on `nightly` (applied automatically with each XPan / Open Gate / Scope mode; `get_movie_aspect` stays stock):
+  1. `0x1_1D36_3B5C/64/B4/BC` (4 `code32` words): sets monitor-IPC `16:9` and `256:135` outputs to `(asp_w, asp_h)` / `(c4k_w, c4k_h)`.
+  2. `0x1_1D32_5444..5474` (13 `code32` words in-place inside `disp_letterbox_wrapper`'s dead `{0,0}` check): remaps incoming `x2 == (9<<32)|16` and `(135<<32)|256` to the mode's aspect ratio before branching to `0x1_1D32_54B4` (`bl 0x11d325370`). Both ranges marked soft in `soft_cell()`.
+- **Camera verification (`nightly 2.4.0.5`):** Confirmed working on real S5 II hardware — live view displays correct aspect ratio and off-aspect recordings decode cleanly. Promoted to `main` as **Studio 2.4.1 / Lightbulb OS 1.7.1**.
+
+### 2026-12-06 — Direct Internal Bayer RAW (`IO_PRO` SEN/SRO/B2B Map + Workbench `4:RAW LAB`)
+- Deprioritized ProRes RAW (`0x0158`) in favor of Direct Internal Bayer RAW (`SEN`/`SRO`/`B2B` → `P2M`/`PWCH` → DDR → SD).
+- Verified exact FW 3.7 MMIO bases and offsets from embedded `dump_SEN_SENTOP`, `dump_SEN_P2M0`, `dump_SEN_PWCH0`, `dump_SRO_SROTOP`, `dump_SRO_P2M0`, `dump_SRO_PWCH0`, `dump_B2B_B2BTOP`, `IM_PRO_SROTOP_Ctrl` (`0x11DAACDC0`), and `IM_PRO_SENTOP_Ctrl` (`0x11DAA7888`) — documented in `research/DIRECT_RAW_SRO_SEN_MAP.md`.
+- Fixed wrong `S5II_IMPRO_SROTOP_BASE` (`0x16800000` → verified `0x16100000`) in `s5ii_os/include/lantern_mem.h` and register offset bugs (`P2MCTL +0x08`, `PWCHTRG +0x00`) in `s5ii_os/tools/raw_lab.py`.
+- Added on-camera **Workbench → `4:RAW LAB`** tab in Lightbulb OS with:
+  1. **Gate G1 Read-Only RAW HW Probe (`\DATA\RAWPROBE.TXT`)** — full read-only snapshot of `IMX410`, `SENTOP`, `SRO0..2_TOP`, `B2B0..2_TOP`, all `SEN`/`SRO`/`B2B` `P2M`/`PWCH` channels, and `B2R_PIPE0..1`.
+  2. **Gate G3 Sustained DFS SD Write Benchmark (`\DATA\SDBENCH.TXT`)** — streams 32 MiB of non-compressible pseudo-random data via `kern_broker` timed at 24 MHz `CNTVCT_EL0` (integer-only math, zero FP/NEON), reporting sustained MB/s, worst chunk stall ms, and 2K/3K 24p RAW feasibility verdicts.
+- Added `raw_lab.py parse-probe <RAWPROBE.TXT>` and `raw_lab.py unpack-raw <frame.bin> --out <frame.dng>` offline converters.
+
+## 3K binned readout: aliasing, not shifted colour planes (2026-12-09)
+
+- Question: are the stair-stepped diagonals and the shimmer on fine detail (RAW100, the yellow crane, 2984×1248, LOSSLESS10) caused by 2×2 binning putting the colour samples at uneven positions? Plain averaging of same-colour pixels 2 apart would move G1, G2 and B by half an output pixel against R, and every debayer would zig-zag. `[PROVEN]` no.
+- Sub-pixel registration of the four planes (frames 0, 60, 120, against G1, plane-sample units): G2 +0.500 / −0.500, B 0.000 / −0.500, R +0.56 / −0.06. That is the even Bayer grid; plain averaging would give G2 +0.25 / −0.25. The sensor's binning keeps the centres even (weighted binning or an equivalent). `[PROVEN]`
+- No line skipping either: high- to mid-frequency energy of G1 is about the same vertically and horizontally (y/x 0.75–0.93). `[PROVEN]` for this clip.
+- So it is aliasing: no optical low-pass filter, and the binning passes detail up to the Bayer limit (G1 power at 0.35–0.5 cycles/sample is about 10% of 0.1–0.2). It folds back as false diagonals, stair steps and false colour that move with the image. `[PROVEN]` from the spectra and the crops.
+- Studio's answer is the export option **Anti-alias** (Off / Light / Strong, `s5rv_antialias`). It demosaics (Malvar–He–Cutler), low-passes luma just below the Bayer limit ([a, 1−2a, a], a = 0.125 / 0.25), smooths colour ratios (Gaussian σ 1), writes the same Bayer mosaic back, and keeps the original pixel where the detail is within the noise (flat areas and grain stay as recorded) and within 6 px of clipped pixels. On RAW100 the false colour on the crane and the wires is gone, and Light keeps most of the sharpness. It cannot remove aliasing that folded far down; a diffusion filter on the lens prevents it.
