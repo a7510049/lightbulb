@@ -45,7 +45,13 @@ python3 tools/s5ii_capture_events.py --ptp --output s5ii-events.jsonl
 
 ### Windows：觀察 LUMIX Tether 的儲存資料夾
 
-先在 LUMIX Tether 設定將相片傳到電腦上的資料夾，再執行：
+先在 LUMIX Tether 設定將相片傳到電腦上的資料夾。雙擊
+[`s5ii_capture_events_win.cmd`](s5ii_capture_events_win.cmd)，選取該資料夾，
+依繁中提示完成四個階段。報告預設存到桌面，檔名為
+`S5II-capture-日期時間.jsonl`。這個版本使用 Windows 內建的 PowerShell，
+無須安裝 Python 或以系統管理員執行。
+
+已安裝 Python 的使用者也可執行：
 
 ```powershell
 py -3 tools/s5ii_capture_events.py --folder "C:\Photos\Tether" --output s5ii-tether.jsonl

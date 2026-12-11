@@ -10,3 +10,4 @@ doom/generic/** linguist-vendored
 research/** linguist-documentation
 research/evidence/** -text
 research/tables/** -text
+tools/s5ii_capture_events_win.cmd -text whitespace=cr-at-eol
