@@ -3,7 +3,7 @@
  *
  * Cleanly separates everyday camera controls from developer/research tools:
  *   - Tab 0 [CAMERA]    (default): Camera Patches, Settings, Doom (100% data-driven)
- *   - Tab 1 [DEV TOOLS]          : Research Workbench, Timing Inspector
+ *   - Tab 1 [DEV TOOLS]          : Research Workbench, Timing Inspector, Display Probe, Sound Preview
  *
  * Left/Right switches tabs; Up/Down moves selection; SET opens selected module.
  */
@@ -69,7 +69,7 @@ static const char *cat_label(uint8_t cat)
 
 /* Collect registry indices belonging to the active tab:
  *   Tab 0 [HOME]   : Direct RAW Video, Camera Patches, Settings
- *   Tab 1 [TOOLS]  : Research Workbench, Timing Inspector
+ *   Tab 1 [TOOLS]  : Research Workbench, Timing Inspector, Display Probe, Sound Preview
  *   Tab 2 [EXTRAS] : Doom */
 static uint32_t collect_tab_modules(uint32_t tab, uint32_t *out_idxs, uint32_t cap)
 {
@@ -232,7 +232,8 @@ void home_ui_render(void)
         }
 
         /* Bold 16x16 Module Title + Clean Right Status */
-        kern_disp_draw_text_ex(card_x + 18, cur_y + (card_h >= 90 ? 16 : 12), m->name, fg, LCOL_TRANSP, 2, 2);
+        kern_disp_draw_text_ex(card_x + 18, cur_y + (card_h >= 90 ? 16 : 12), m == &g_mod_sound_preview ? os_tr(m->name, "音效試播") : m->name,
+                               fg, LCOL_TRANSP, 2, 2);
 
         const char *st_s = status_name(st);
         uint8_t st_c = sel ? th->sel_fg : status_color(th, st);

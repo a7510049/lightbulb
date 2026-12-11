@@ -51,6 +51,7 @@ static const lantern_module_t *const g_modules[] = {
     &g_mod_patches,
     &g_mod_raw,
     &g_mod_dprobe,
+    &g_mod_sound_preview,
 };
 
 #define LANTERN_MOD_COUNT ((uint32_t)(sizeof(g_modules) / sizeof(g_modules[0])))

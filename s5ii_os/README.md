@@ -61,6 +61,16 @@ The Makefile expects Doom in `../doom/s5ii_doom`, `../doom/generic/doomgeneric` 
 - [`../docs/KEY_ADDRESSES.md`](../docs/KEY_ADDRESSES.md): confirmed addresses.
 - [`../research/RESEARCH_LOG.md`](../research/RESEARCH_LOG.md): stages B1 to B15. Recording modes and safety: [B23](../research/RESEARCH_LOG_B23.md) and [B24](../research/RESEARCH_LOG_B24.md).
 
+## Sound Preview
+
+Copy a PCM WAV file to `DATA/SHUTTER.WAV` on the SD card. Use 48 kHz, signed
+16-bit PCM, mono, up to one second. Enable **Doom Sound** in **Settings** to
+allow speaker playback and use **Doom Volume** to set the volume. Open
+**Tools → Sound Preview** on the camera and press **SET** to play it. Press
+**Q** to stop and return home. The module reads the file on each play and uses
+the existing speaker service. This is a standalone preview. The stock shutter
+sound and capture behavior are unaffected.
+
 ## Safety
 
 Experiments change only working memory and the code cave. Taking the battery out undoes them.

@@ -528,8 +528,8 @@ int main(int argc, char **argv)
           "A8: Stale QUIT from prior session does NOT trigger shutdown");
     CHECK(sizeof(lantern_status_page_t) <= LANTERN_STATUS_SIZE,
           "Status page struct fits inside 256 B LANTERN_STATUS_SIZE window");
-    CHECK(kern_module_count() == 7,
-          "Kernel registry has 7 modules (Workbench, Inspector, Doom, Settings, Camera Patches, Direct RAW Video, Display Probe)");
+    CHECK(kern_module_count() == 8 && kern_module_get(7) == &g_mod_sound_preview,
+          "Kernel registry includes Sound Preview after the existing modules");
     CHECK(kern_broker_is_gr1_hidden(), "Boot hides Pipe-0 GR1 HUD");
     CHECK(kern_input_is_hooked(), "Boot installs TSK4302 input manager");
     CHECK(count_nonblack_pixels(kern_disp_get_backbuf()) > 20000, "Home Shell renders large high-contrast UI");

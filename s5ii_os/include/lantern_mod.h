@@ -55,5 +55,6 @@ extern const lantern_module_t g_mod_settings;
 extern const lantern_module_t g_mod_patches;
 extern const lantern_module_t g_mod_raw;
 extern const lantern_module_t g_mod_dprobe;
+extern const lantern_module_t g_mod_sound_preview;
 
 #endif /* LANTERN_MOD_H */

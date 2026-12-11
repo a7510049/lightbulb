@@ -69,7 +69,8 @@ KERN_SRCS := \
     modules/mod_settings.c \
     modules/mod_patches.c \
     modules/mod_raw.c \
-    modules/mod_dprobe.c
+    modules/mod_dprobe.c \
+    modules/mod_sound_preview.c
 
 A64_KERN_OBJS := \
     $(BUILD)/a64/crt0.o \
@@ -89,7 +90,7 @@ HOST_DOOM_ISOLATED_OBJS := \
     $(BUILD)/host_dg/s5ii_sound.o \
     $(patsubst %.c,$(BUILD)/host_dg/%.o,$(DOOM_SRCS))
 
-.PHONY: all clean audit test hil scan-test prores-patch verify-patch s5raw-test b15-test lxdump-test memsnap-test
+.PHONY: all clean audit test hil scan-test sound-preview-test prores-patch verify-patch s5raw-test b15-test lxdump-test memsnap-test
 
 all: $(BUILD)/lantern_loader_payload.bin $(BUILD)/lantern_btn_boot_stub.bin $(BUILD)/BULB.TXT $(BUILD)/lantern_host_test audit test hil
 
@@ -205,6 +206,9 @@ $(BUILD)/a64/mod_patches.o: modules/mod_patches.c include/*.h | $(BUILD)/a64
 $(BUILD)/a64/mod_raw.o: modules/mod_raw.c include/*.h | $(BUILD)/a64
 	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
 
+$(BUILD)/a64/mod_sound_preview.o: modules/mod_sound_preview.c include/*.h | $(BUILD)/a64
+	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
+
 $(BUILD)/a64/mod_dprobe.o: modules/mod_dprobe.c include/*.h | $(BUILD)/a64
 	$(CLANG) $(A64_KERN_CFLAGS) -c $< -o $@
 
@@ -298,6 +302,9 @@ $(BUILD)/host/mod_patches.o: modules/mod_patches.c include/*.h | $(BUILD)/host
 $(BUILD)/host/mod_raw.o: modules/mod_raw.c include/*.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
 
+$(BUILD)/host/mod_sound_preview.o: modules/mod_sound_preview.c include/*.h | $(BUILD)/host
+	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
+
 $(BUILD)/host/mod_dprobe.o: modules/mod_dprobe.c include/*.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -c $< -o $@
 
@@ -325,13 +332,19 @@ $(BUILD)/lantern_host_test: $(HOST_KERN_OBJS) $(HOST_DOOM_ISOLATED_OBJS)
 $(BUILD)/host/scan_host_test: modules/lantern_scan.c host_test/scan_host_test.c include/lantern_scan.h | $(BUILD)/host
 	$(CLANG) $(HOST_COMMON_FLAGS) -o $@ modules/lantern_scan.c host_test/scan_host_test.c
 
+$(BUILD)/host/sound_preview_test: modules/mod_sound_preview.c host_test/sound_preview_test.c include/*.h | $(BUILD)/host
+	$(CLANG) $(HOST_COMMON_FLAGS) -o $@ modules/mod_sound_preview.c host_test/sound_preview_test.c
+
+sound-preview-test: $(BUILD)/host/sound_preview_test
+	./$(BUILD)/host/sound_preview_test
+
 scan-test: $(BUILD)/host/scan_host_test
 	./$(BUILD)/host/scan_host_test
 
 audit: $(BUILD)/BULB.TXT $(BUILD)/lantern_loader_payload.bin
 	$(PYTHON) tools/verify_layout.py
 
-test: $(BUILD)/lantern_host_test
+test: $(BUILD)/lantern_host_test sound-preview-test
 	./$(BUILD)/lantern_host_test ../doom/freedoom1.wad
 
 hil: $(BUILD)/BULB.TXT $(BUILD)/lantern_loader_payload.bin $(BUILD)/lantern_host_test
